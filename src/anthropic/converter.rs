@@ -1409,11 +1409,16 @@ fn map_tool_input_to_kiro(
             maybe_insert(&mut out, "timeout", take_first(&obj, &["timeout"]));
         }
         ("Read", "read_file") => {
-            if obj.contains_key("pages") && !obj.get("pages").is_some_and(|v| v.is_null()) {
-                return Err(ConversionError::UnsupportedToolMapping(
-                    "Claude Code Read.pages has no Kiro read_file equivalent".to_string(),
-                ));
-            }
+            // Read.pages（PDF 页码范围）在 Kiro read_file 中无对应字段。
+            // 历史 tool_use 已执行完毕，结果在对应 tool_result 中，丢弃 pages 不影响语义；
+            // 页码信息写入 explanation 保留上下文，避免整个请求 400。
+            let pages = obj
+                .get("pages")
+                .filter(|v| !v.is_null())
+                .map(|v| match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                });
             maybe_insert(&mut out, "path", take_first(&obj, &["file_path", "path"]));
             let offset = obj.get("offset").and_then(optional_number);
             let limit = obj.get("limit").and_then(optional_number);
@@ -1427,6 +1432,11 @@ fn map_tool_input_to_kiro(
             maybe_insert(&mut out, "explanation", take_first(&obj, &["explanation"]));
             out.entry("explanation".to_string())
                 .or_insert_with(|| default_explanation(client_name));
+            if let Some(pages) = pages
+                && let Some(serde_json::Value::String(exp)) = out.get_mut("explanation")
+            {
+                exp.push_str(&format!(" (pages: {})", pages));
+            }
         }
         ("Glob", "file_search") => {
             maybe_insert(&mut out, "query", take_first(&obj, &["pattern", "query"]));
@@ -3181,14 +3191,17 @@ mod tests {
     }
 
     #[test]
-    fn cc_outbound_read_pages_errors() {
-        let err = map_tool_input_to_kiro(
+    fn cc_outbound_read_pages_degrades() {
+        let read = map_tool_input_to_kiro(
             "Read",
-            serde_json::json!({"file_path": "/a", "pages": "1-3"}),
+            serde_json::json!({"file_path": "/a.pdf", "pages": "1-3"}),
             ToolCompatibilityMode::ClaudeCode,
         )
-        .unwrap_err();
-        assert!(matches!(err, ConversionError::UnsupportedToolMapping(_)));
+        .unwrap();
+        assert_eq!(read["path"], serde_json::json!("/a.pdf"));
+        assert!(read.get("pages").is_none(), "pages 不透传给 Kiro");
+        let exp = read["explanation"].as_str().unwrap();
+        assert!(exp.contains("pages: 1-3"), "页码保留在 explanation: {exp}");
     }
 
     #[test]
