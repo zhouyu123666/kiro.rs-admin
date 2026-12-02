@@ -1959,7 +1959,7 @@ fn convert_tools(
         let schema = if is_builtin {
             kiro_builtin_tool_schema(&mapped_name).ok_or_else(|| {
                 ConversionError::UnsupportedToolMapping(format!(
-                    "{} 无法映射到 Kiro 工具 schema",
+                    "{} 无法映射到 Claude 工具 schema",
                     t.name
                 ))
             })?

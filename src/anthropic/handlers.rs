@@ -786,7 +786,7 @@ pub async fn post_messages(
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(ErrorResponse::new(
                     "service_unavailable",
-                    "Kiro API provider not configured",
+                    "Claude API provider not configured",
                 )),
             )
                 .into_response();
@@ -1797,7 +1797,7 @@ pub async fn post_messages_cc(
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(ErrorResponse::new(
                     "service_unavailable",
-                    "Kiro API provider not configured",
+                    "Claude API provider not configured",
                 )),
             )
                 .into_response();
