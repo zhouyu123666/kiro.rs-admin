@@ -236,6 +236,7 @@ fn prepare_request(
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
+            cache_control: None,
         });
     }
     chat.messages.push(OpenAIMessage {
@@ -244,6 +245,7 @@ fn prepare_request(
         tool_calls: Vec::new(),
         tool_call_id: None,
         name: None,
+        cache_control: None,
     });
     append_summary_turn(&mut chat.messages);
     validate_tool_sequence(&chat.messages)?;
@@ -331,6 +333,7 @@ fn append_summary_turn(messages: &mut Vec<OpenAIMessage>) {
                     tool_calls: Vec::new(),
                     tool_call_id: Some(call_id),
                     name: None,
+                    cache_control: None,
                 });
             }
         }
@@ -341,6 +344,7 @@ fn append_summary_turn(messages: &mut Vec<OpenAIMessage>) {
         tool_calls: Vec::new(),
         tool_call_id: None,
         name: None,
+        cache_control: None,
     });
 }
 
@@ -404,7 +408,7 @@ async fn run_attempt(
     key_ctx: KeyContext,
     request: crate::anthropic::types::MessagesRequest,
 ) -> Result<AssistantParts, AttemptError> {
-    let response = post_messages(State(state), Extension(key_ctx), Json(request)).await;
+    let response = post_messages(State(state), Extension(key_ctx), HeaderMap::new(), Json(request)).await;
     let status = response.status();
     let (parts, body) = response.into_parts();
     let bytes = to_bytes(body, MAX_COLLECT_BYTES).await.map_err(|error| {
@@ -1009,6 +1013,7 @@ mod tests {
             tool_calls: Vec::new(),
             tool_call_id: Some("call_stored".to_string()),
             name: None,
+            cache_control: None,
         }];
         let stats = bound_tool_outputs_for_retry(&mut previous, None);
         assert_eq!(stats.items, 1);

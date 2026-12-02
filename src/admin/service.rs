@@ -37,7 +37,7 @@ use super::types::{
     ProxyCheckUrlRequest, ProxyPoolEntry, ProxyPoolResponse, QuotaExceededResult,
     QuotaResetRecoveryConfigResponse, RetryPolicyResponse, SetAccountThrottleConfigRequest,
     SetLoadBalancingModeRequest, SetLogGovernanceConfigRequest, SetProxyBalancingModeRequest,
-    SetQuotaResetRecoveryConfigRequest, SetRetryPolicyRequest,
+    SetQuotaResetRecoveryConfigRequest, SetRetryPolicyRequest, ToolCompatibilityConfig,
     SetUpdateConfigRequest, StartIdcLoginRequest, StartIdcLoginResponse, StartSocialLoginRequest,
     StartSocialLoginResponse, UpdateCheckInfo, UpdateConfigResponse, UpdateCredentialRequest,
     UpdateRefreshTokenRequest,
@@ -2189,6 +2189,24 @@ impl AdminService {
             .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
 
         Ok(self.get_quota_reset_recovery_config())
+    }
+
+    /// 获取工具兼容模式
+    pub fn get_tool_compatibility_mode(&self) -> ToolCompatibilityConfig {
+        ToolCompatibilityConfig {
+            mode: self.token_manager.tool_compatibility_mode(),
+        }
+    }
+
+    /// 热切换工具兼容模式（持久化到 config.json，后续请求立即生效）
+    pub fn set_tool_compatibility_mode(
+        &self,
+        req: ToolCompatibilityConfig,
+    ) -> Result<ToolCompatibilityConfig, AdminServiceError> {
+        self.token_manager
+            .set_tool_compatibility_mode(req.mode)
+            .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+        Ok(self.get_tool_compatibility_mode())
     }
 
     /// 获取普通 429 重试策略

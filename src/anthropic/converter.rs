@@ -514,8 +514,17 @@ fn model_uses_gpt_reasoning_effort(model_id: &str) -> bool {
     )
 }
 
+/// 使用 `additionalModelRequestFields.reasoning.effort`（而非 `output_config.effort`）
+/// 下发 effort 的模型：GPT-5.6 系列与 Grok 4.7。
+///
+/// Grok 4.7 上游 schema 拒绝 `output_config`（400 `property 'output_config' is not
+/// defined in the schema`），但接受 `reasoning.effort`。
+fn model_uses_reasoning_wire_field(model_id: &str) -> bool {
+    model_uses_gpt_reasoning_effort(model_id) || model_id.eq_ignore_ascii_case("grok-4.7")
+}
+
 fn model_supports_native_reasoning(model_id: &str) -> bool {
-    if model_uses_gpt_reasoning_effort(model_id) {
+    if model_uses_reasoning_wire_field(model_id) {
         return true;
     }
     let m = model_id.to_ascii_lowercase();
@@ -526,6 +535,7 @@ fn model_supports_native_reasoning(model_id: &str) -> bool {
         || m.contains("mythos-5")
         || m.contains("sonnet-5")
         || m.contains("opus-5")
+        || m.contains("haiku-5")
         || m.contains("claude-5")
 }
 
@@ -644,6 +654,10 @@ fn normalize_effort_for_model(model_id: &str, raw_effort: &str) -> Option<String
         EffortTier::High
     } else if requested == EffortTier::XHigh && !model_supports_xhigh_effort(model_id) {
         EffortTier::High
+    } else if requested == EffortTier::Max && model_id.eq_ignore_ascii_case("grok-4.7") {
+        // grok-4.7 上游 reasoning.effort 枚举为 low/medium/high/xhigh，不接受 max
+        //（实测 400 REQUEST_BODY_INVALID），映射到最高档 xhigh。GPT-5.6 的 max 保持原样。
+        EffortTier::XHigh
     } else {
         requested
     };
@@ -716,7 +730,7 @@ fn build_additional_model_request_fields(
     }
 
     let effort = select_native_reasoning_effort(req, model_id);
-    if model_uses_gpt_reasoning_effort(model_id) {
+    if model_uses_reasoning_wire_field(model_id) {
         Some(AdditionalModelRequestFields {
             output_config: None,
             reasoning: Some(KiroReasoningConfig { effort }),
@@ -808,6 +822,62 @@ fn is_valid_uuid(s: &str) -> bool {
     s.len() == 36 && s.chars().filter(|c| *c == '-').count() == 4
 }
 
+/// 请求没有会话 id 时，按内容派生稳定的 conversationId：系统提示 + 第一条 user 消息。
+/// 两者在同一会话的后续轮次里不变，所以每轮得到同一个 id；只取文本和图片数据，
+/// 不受客户端每轮挪动 cache_control 断点的影响。
+pub(crate) fn derive_conversation_id(req: &MessagesRequest) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"kiro-rs.derived-conversation.v1\0");
+    for s in req.system.iter().flatten() {
+        hasher.update(s.text.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.update(b"\x01");
+    if let Some(first) = req.messages.iter().find(|m| m.role == "user") {
+        match &first.content {
+            // 纯字符串按「一个 text 块」计：pi-ai 等客户端第一轮把首条消息转成带 cache_control
+            // 的块数组，之后几轮又发成字符串，两种写法必须得到同一个 id。
+            serde_json::Value::String(s) => {
+                hasher.update(s.as_bytes());
+                hasher.update(b"\0");
+            }
+            serde_json::Value::Array(blocks) => {
+                for block in blocks {
+                    if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                        hasher.update(text.as_bytes());
+                    } else if let Some(data) =
+                        block.pointer("/source/data").and_then(|v| v.as_str())
+                    {
+                        hasher.update(data.as_bytes());
+                    } else if let Some(t) = block.get("type").and_then(|v| v.as_str()) {
+                        hasher.update(t.as_bytes());
+                    }
+                    hasher.update(b"\0");
+                }
+            }
+            _ => {}
+        }
+    }
+    let digest = format!("{:x}", hasher.finalize());
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, digest.as_bytes()).to_string()
+}
+
+/// 解析请求的稳定会话 ID（优先 `metadata.user_id` 中的 session UUID，回退到内容派生 ID）。
+pub(crate) fn resolve_conversation_id(req: &MessagesRequest) -> String {
+    req.metadata
+        .as_ref()
+        .and_then(|m| m.user_id.as_ref())
+        .and_then(|user_id| extract_session_id(user_id))
+        .unwrap_or_else(|| derive_conversation_id(req))
+}
+
+/// 由 conversationId 确定性派生 agentContinuationId（UUID v5，命名空间固定）。
+/// 同一会话在进程重启、多副本之间都得到同一个值。
+fn derive_agent_continuation_id(conversation_id: &str) -> String {
+    let name = format!("agent-continuation:{conversation_id}");
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes()).to_string()
+}
+
 /// 收集历史消息中使用的所有工具名称
 fn collect_history_tool_names(history: &[Message]) -> Vec<String> {
     let mut tool_names = Vec::new();
@@ -872,18 +942,29 @@ pub fn convert_request_with_mode(
         return Err(ConversionError::EmptyMessages);
     }
 
+    // 2.4. 规范化 role=system 的消息（Kiro 历史只有 user/assistant 两种角色）。
+    // 有文本的变成一条用 <system-reminder> 包住的 user 消息，留在原位置，随后和相邻的
+    // user 消息合并；没有文本的 system 消息丢掉；其他未知角色丢掉并记 warn。
+    // 必须在 prefill 截断和末尾合并之前做，否则末尾的 system 会被当成 prefill 截掉。
+    let normalized_messages = normalize_system_messages(&req.messages);
+    let source: &[super::types::Message] = normalized_messages
+        .as_deref()
+        .unwrap_or(req.messages.as_slice());
+    if source.is_empty() {
+        return Err(ConversionError::EmptyMessages);
+    }
+
     // 2.5. 预处理 prefill：如果末尾是 assistant，静默丢弃并截断到最后一条 user
     // Claude 4.x 已弃用 assistant prefill，Kiro API 也不支持
-    let messages: &[_] = if req.messages.last().is_some_and(|m| m.role != "user") {
+    let messages: &[_] = if source.last().is_some_and(|m| m.role != "user") {
         tracing::info!("检测到末尾 assistant 消息（prefill），静默丢弃");
-        let last_user_idx = req
-            .messages
+        let last_user_idx = source
             .iter()
             .rposition(|m| m.role == "user")
             .ok_or(ConversionError::EmptyMessages)?;
-        &req.messages[..=last_user_idx]
+        &source[..=last_user_idx]
     } else {
-        &req.messages
+        source
     };
 
     // 2.6. 末尾连续多条 user（典型：tool_result 之后紧跟一条客户端提醒）合并成一条当前消息。
@@ -899,14 +980,12 @@ pub fn convert_request_with_mode(
     };
 
     // 3. 生成会话 ID 和代理 ID
-    // 优先从 metadata.user_id 中提取 session UUID 作为 conversationId
-    let conversation_id = req
-        .metadata
-        .as_ref()
-        .and_then(|m| m.user_id.as_ref())
-        .and_then(|user_id| extract_session_id(user_id))
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let agent_continuation_id = Uuid::new_v4().to_string();
+    // 优先从 metadata.user_id 中提取 session UUID 作为 conversationId；
+    // 没有会话 id 时按内容派生稳定 id（系统提示 + 第一条 user 消息），不再每次随机：
+    // 随机 id 让按会话固定凭据的粘性路由永远不命中。
+    let conversation_id = resolve_conversation_id(req);
+    // agentContinuationId 从 conversationId 确定性派生，同一会话的请求体在会话 id 之外保持一致。
+    let agent_continuation_id = derive_agent_continuation_id(&conversation_id);
 
     // 4. 确定触发类型
     let chat_trigger_type = determine_chat_trigger_type(req);
@@ -2222,6 +2301,63 @@ fn merge_trailing_user_messages(
     Some(out)
 }
 
+/// 把 role=system 的消息规范化成 Kiro 能表达的形式。没有 system / 未知角色消息时返回 None（原样使用）。
+///
+/// - 有文本的 system 消息变成一条 user 消息，文本用 <system-reminder> 包住，留在原位置。
+///   之后它和相邻的 user 消息合并（历史里由 build_history 合并，末尾由
+///   merge_trailing_user_messages 合并）；末尾的 system 消息成为当前消息的一部分，
+///   不会被当成 prefill 截掉，也不改动最前面的系统提示（避免前缀缓存失效）。
+/// - 没有文本的 system 消息（例如只带 output_config）直接丢掉。
+/// - user/assistant/system 以外的角色丢掉并记 warn 日志（修复前同样被静默丢弃，
+///   这里保持不报错，只是不再"静默"）。
+fn normalize_system_messages(
+    messages: &[super::types::Message],
+) -> Option<Vec<super::types::Message>> {
+    let known =
+        |m: &super::types::Message| matches!(m.role.as_str(), "user" | "assistant" | "system");
+    if messages.iter().all(|m| known(m) && m.role != "system") {
+        return None;
+    }
+    let mut out = Vec::with_capacity(messages.len());
+    for m in messages {
+        if !known(m) {
+            tracing::warn!(role = %m.role, "丢弃不支持的消息角色（只认 user/assistant/system）");
+            continue;
+        }
+        if m.role != "system" {
+            out.push(m.clone());
+            continue;
+        }
+        let text = system_message_text(&m.content);
+        if text.trim().is_empty() {
+            tracing::debug!("丢弃没有文本的 system 消息");
+            continue;
+        }
+        out.push(super::types::Message {
+            role: "user".to_string(),
+            content: serde_json::json!([{
+                "type": "text",
+                "text": format!("<system-reminder>\n{text}\n</system-reminder>")
+            }]),
+        });
+    }
+    Some(out)
+}
+
+/// system 消息的文本：字符串，或 content 数组里所有 text 块按换行拼接
+fn system_message_text(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
 /// 合并多个 user 消息
 fn merge_user_messages(
     messages: &[&super::types::Message],
@@ -2882,6 +3018,7 @@ mod tests {
 
         MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: model.to_string(),
             max_tokens: 1024,
             messages: vec![AnthropicMessage {
@@ -2895,6 +3032,7 @@ mod tests {
             thinking: None,
             output_config: Some(OutputConfig {
                 effort: effort.to_string(),
+                format: None,
             }),
             metadata: None,
         }
@@ -2932,6 +3070,74 @@ mod tests {
             budget_tokens: 20000,
         });
         req
+    }
+
+    #[test]
+    fn grok_4_7_context_window_and_reasoning_wire_field() {
+        // Kiro 上游 ListAvailableModels：grok-4.7 maxInputTokens = 500000。
+        assert_eq!(map_model("grok-4.7"), Some("grok-4.7".to_string()));
+        assert_eq!(get_context_window_size("grok-4.7"), 500_000);
+        assert!(model_supports_native_reasoning("grok-4.7"));
+
+        // 上游拒绝 output_config，effort 必须走 reasoning 字段。
+        // xhigh 已实测为 grok-4.7 接受的最高档。
+        for effort in ["low", "medium", "high", "xhigh"] {
+            let req = minimal_request_with_effort("grok-4.7", effort);
+            let fields = convert_request(&req)
+                .unwrap()
+                .additional_model_request_fields
+                .expect("Grok 4.7 effort should be forwarded");
+            assert!(fields.output_config.is_none());
+            assert_eq!(fields.reasoning.unwrap().effort, effort);
+        }
+
+        // 未确认的 none 仍按非 GPT 模型回退 high。
+        assert_eq!(
+            normalize_effort_for_model("grok-4.7", "none").as_deref(),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn grok_4_7_maps_max_effort_to_verified_xhigh() {
+        // Kiro 上游 grok-4.7 的 reasoning.effort 枚举为 low/medium/high/xhigh：
+        // 实测 max 返回 400 REQUEST_BODY_INVALID，xhigh 返回 200。
+        // 客户端若仍发送 output_config.effort=max，应映射为已验证的最高档 xhigh。
+        assert_eq!(
+            normalize_effort_for_model("grok-4.7", "max").as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            normalize_effort_for_model("grok-4.7", "xhigh").as_deref(),
+            Some("xhigh")
+        );
+
+        let req = minimal_request_with_effort("grok-4.7", "max");
+        let fields = convert_request(&req)
+            .unwrap()
+            .additional_model_request_fields
+            .expect("Grok 4.7 max should be mapped and forwarded");
+        assert!(fields.output_config.is_none());
+        assert_eq!(fields.reasoning.unwrap().effort, "xhigh");
+
+        // GPT-5.6 行为不变：max 仍原样走 reasoning.effort。
+        assert_eq!(
+            normalize_effort_for_model("gpt-5.6-sol", "max").as_deref(),
+            Some("max")
+        );
+    }
+
+    #[test]
+    fn haiku_5_5_is_a_native_reasoning_model() {
+        assert!(model_supports_native_reasoning("claude-haiku-5.5"));
+        assert!(!model_supports_native_reasoning("claude-haiku-4.5"));
+        let req = minimal_request_with_effort("claude-haiku-5.5", "medium");
+        let fields = convert_request(&req)
+            .unwrap()
+            .additional_model_request_fields
+            .expect("haiku 5.5 effort should be forwarded");
+        assert!(fields.reasoning.is_none());
+        assert_eq!(fields.output_config.unwrap().effort, "medium");
     }
 
     #[test]
@@ -3233,6 +3439,7 @@ mod tests {
         // 无工具时返回 MANUAL
         let req = MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-sonnet-4.5".to_string(),
             max_tokens: 1024,
             messages: vec![],
@@ -3528,6 +3735,7 @@ mod tests {
         use super::super::types::Message as AnthropicMessage;
         let req = MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-sonnet-4.5".to_string(),
             max_tokens: 1024,
             messages: vec![AnthropicMessage {
@@ -3568,6 +3776,7 @@ mod tests {
 
         let req = MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-sonnet-4.5".to_string(),
             max_tokens: 1024,
             messages: vec![AnthropicMessage {
@@ -3623,6 +3832,7 @@ mod tests {
 
         let req = MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-sonnet-4.5".to_string(),
             max_tokens: 1024,
             messages: vec![
@@ -3687,6 +3897,7 @@ mod tests {
 
         let make_req = |system: Option<Vec<SystemMessage>>| MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-sonnet-4.5".to_string(),
             max_tokens: 1024,
             messages: vec![AnthropicMessage {
@@ -3741,6 +3952,7 @@ mod tests {
         // 创建一个请求，历史中有工具使用，但 tools 列表为空
         let req = MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-sonnet-4.5".to_string(),
             max_tokens: 1024,
             messages: vec![
@@ -3841,6 +4053,7 @@ mod tests {
         // 测试带有 metadata 的请求，应该使用 session UUID 作为 conversationId
         let req = MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-sonnet-4.5".to_string(),
             max_tokens: 1024,
             messages: vec![AnthropicMessage {
@@ -3874,6 +4087,7 @@ mod tests {
         // 测试没有 metadata 的请求，应该生成新的 UUID
         let req = MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-sonnet-4.5".to_string(),
             max_tokens: 1024,
             messages: vec![AnthropicMessage {
@@ -4438,6 +4652,7 @@ mod tests {
 
         let req = MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-sonnet-4.5".to_string(),
             max_tokens: 1024,
             messages: vec![
@@ -4508,6 +4723,7 @@ mod tests {
         // user question -> assistant tool_use -> user tool_result (with image + text)
         let req = MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-sonnet-4.5".to_string(),
             max_tokens: 1024,
             messages: vec![
@@ -4569,6 +4785,7 @@ mod tests {
         // text-only tool_result: regression unchanged, should produce no top-level image
         let req = MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-sonnet-4.5".to_string(),
             max_tokens: 1024,
             messages: vec![
@@ -4830,6 +5047,7 @@ mod reasoning_extraction_regression_tests {
     fn opus_55_multi_turn_tool_use_history_has_no_inband_thinking() {
         let req = MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-opus-5.5".to_string(),
             max_tokens: 4096,
             messages: vec![
@@ -4873,6 +5091,7 @@ mod reasoning_extraction_regression_tests {
             }),
             output_config: Some(OutputConfig {
                 effort: "high".to_string(),
+                format: None,
             }),
             metadata: None,
         };
@@ -4949,6 +5168,7 @@ mod reasoning_extraction_regression_tests {
     fn thinking_request(model: &str, thinking_type: &str, effort: Option<&str>) -> MessagesRequest {
         MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: model.to_string(),
             max_tokens: 1024,
             messages: vec![AnthropicMessage {
@@ -4965,6 +5185,7 @@ mod reasoning_extraction_regression_tests {
             }),
             output_config: effort.map(|e| OutputConfig {
                 effort: e.to_string(),
+                format: None,
             }),
             metadata: None,
         }
@@ -5654,5 +5875,217 @@ mod trailing_user_merge_tests {
             !result.conversation_state.history.iter().any(|m| matches!(m,
                 Message::Assistant(a) if a.assistant_response_message.content == "OK"))
         );
+    }
+}
+
+#[cfg(test)]
+mod derived_conversation_id_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn convert(v: serde_json::Value) -> ConversionResult {
+        let req: MessagesRequest = serde_json::from_value(v).unwrap();
+        convert_request(&req).expect("conversion should succeed")
+    }
+
+    #[test]
+    fn fixreq_l12_conversation_id_is_derived_from_content_without_session() {
+        let base = json!({
+            "model": "claude-opus-5.5",
+            "max_tokens": 1024,
+            "system": "agent system prompt",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "build the parser", "cache_control": {"type": "ephemeral"}}
+            ]}]
+        });
+        let id = |v: serde_json::Value| convert(v).conversation_state.conversation_id;
+        let id1 = id(base.clone());
+        assert_eq!(id1, id(base.clone()), "same conversation must keep its id");
+        assert!(Uuid::parse_str(&id1).is_ok());
+
+        let mut next = base.clone();
+        next["messages"][0]["content"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("cache_control");
+        next["messages"].as_array_mut().unwrap().extend([
+            json!({"role": "assistant", "content": "parsed"}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "now tests", "cache_control": {"type": "ephemeral"}}
+            ]}),
+        ]);
+        assert_eq!(id(next), id1, "later rounds and moved cache breakpoints keep the id");
+
+        let mut other = base.clone();
+        other["messages"][0]["content"][0]["text"] = json!("a different task");
+        assert_ne!(id(other), id1);
+
+        let mut with_session = base;
+        with_session["metadata"] = json!({
+            "user_id": "user_x_account__session_a0662283-7fd3-4399-a7eb-52b9a717ae88"
+        });
+        assert_eq!(id(with_session), "a0662283-7fd3-4399-a7eb-52b9a717ae88");
+    }
+
+    #[test]
+    fn fixreq_l12_string_and_single_text_block_first_message_share_id() {
+        // pi-ai 第一轮：首条 user 是带 cache_control 的块数组；第二轮起：同一条消息是纯字符串。
+        let as_block = json!({
+            "model": "claude-opus-5.5",
+            "max_tokens": 1024,
+            "system": "agent system prompt",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "build the parser", "cache_control": {"type": "ephemeral"}}
+            ]}]
+        });
+        let as_string = json!({
+            "model": "claude-opus-5.5",
+            "max_tokens": 1024,
+            "system": "agent system prompt",
+            "messages": [
+                {"role": "user", "content": "build the parser"},
+                {"role": "assistant", "content": "parsed"},
+                {"role": "user", "content": [{"type": "text", "text": "now tests", "cache_control": {"type": "ephemeral"}}]}
+            ]
+        });
+        let id = |v: serde_json::Value| convert(v).conversation_state.conversation_id;
+        assert_eq!(id(as_block), id(as_string));
+    }
+
+    #[test]
+    fn agent_continuation_id_is_deterministic_per_conversation() {
+        assert_eq!(
+            derive_agent_continuation_id("c1"),
+            derive_agent_continuation_id("c1")
+        );
+        assert_ne!(
+            derive_agent_continuation_id("c1"),
+            derive_agent_continuation_id("c2")
+        );
+    }
+}
+
+#[cfg(test)]
+mod system_message_normalization_tests {
+    use super::*;
+    use crate::kiro::model::requests::conversation::Message as KiroMessage;
+    use serde_json::json;
+
+    fn convert(v: serde_json::Value) -> ConversionResult {
+        let req: MessagesRequest = serde_json::from_value(v).unwrap();
+        convert_request(&req).expect("conversion should succeed")
+    }
+
+    fn current(r: &ConversionResult) -> &str {
+        &r.conversation_state
+            .current_message
+            .user_input_message
+            .content
+    }
+
+    fn history_text(r: &ConversionResult) -> String {
+        serde_json::to_string(&r.conversation_state.history).unwrap()
+    }
+
+    #[test]
+    fn mid_conversation_system_message_reaches_model() {
+        let r = convert(json!({
+            "model": "claude-opus-4.6",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "start"},
+                {"role": "assistant", "content": "started"},
+                {"role": "system", "content": "SYS_NOTE_41 tool set changed"},
+                {"role": "user", "content": "continue"}
+            ]
+        }));
+        let content = current(&r);
+        assert!(
+            content.contains("<system-reminder>\nSYS_NOTE_41 tool set changed\n</system-reminder>"),
+            "{content}"
+        );
+        assert!(content.contains("continue"));
+    }
+
+    #[test]
+    fn system_inside_history_merges_into_user_turn() {
+        let r = convert(json!({
+            "model": "claude-opus-4.6",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "first"},
+                {"role": "system", "content": [{"type": "text", "text": "SYS_HIST_71"}]},
+                {"role": "assistant", "content": "reply"},
+                {"role": "user", "content": "next"}
+            ]
+        }));
+        assert!(history_text(&r).contains("SYS_HIST_71"));
+        assert!(matches!(
+            r.conversation_state.history.last(),
+            Some(KiroMessage::Assistant(_))
+        ));
+        assert_eq!(current(&r), "next");
+    }
+
+    #[test]
+    fn trailing_system_is_not_dropped_as_prefill() {
+        let r = convert(json!({
+            "model": "claude-opus-4.6",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": "reply"},
+                {"role": "user", "content": "second question"},
+                {"role": "system", "content": "SYS_TAIL_61"}
+            ]
+        }));
+        let content = current(&r);
+        assert!(content.contains("second question"), "{content}");
+        assert!(content.contains("SYS_TAIL_61"), "{content}");
+
+        // 真正的 assistant prefill 仍按原规则丢弃
+        let r = convert(json!({
+            "model": "claude-opus-4.6",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "PARTIAL_62"}
+            ]
+        }));
+        assert_eq!(current(&r), "q");
+        assert!(!history_text(&r).contains("PARTIAL_62"));
+    }
+
+    #[test]
+    fn empty_system_messages_are_dropped() {
+        let r = convert(json!({
+            "model": "claude-opus-4.6",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "system", "content": []},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "go"},
+                {"role": "system", "content": []}
+            ]
+        }));
+        assert_eq!(current(&r), "go");
+        assert!(!history_text(&r).contains("system-reminder"));
+    }
+
+    #[test]
+    fn unknown_role_is_dropped_not_rejected() {
+        let r = convert(json!({
+            "model": "claude-opus-4.6",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "critic", "content": "IGNORED_81"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "go"}
+            ]
+        }));
+        assert_eq!(current(&r), "go");
+        assert!(!history_text(&r).contains("IGNORED_81"));
     }
 }

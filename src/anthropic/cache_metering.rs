@@ -608,7 +608,9 @@ fn extract_segments(req: &MessagesRequest, credential_id: u64) -> (Vec<Segment>,
     // tool_result 也是 role=user，锚点每轮指向不同物理消息，前缀永不对齐，
     // 导致 cache_read 恒为 0、全部记成 creation。
 
-    let mut active_ttl: Option<i64> = None;
+    // 顶层 cache_control（自动缓存）：从一开始就激活 message-end 隐式断点，
+    // 断点随多轮对话向前移动；请求最后一个 block 仍只预热不作为本轮断点。
+    let mut active_ttl: Option<i64> = explicit_ttl(req.cache_control.as_ref());
 
     // 1. tools（全部喂入，作为前缀基础的一部分；工具定义跨轮稳定）。
     if let Some(tools) = req.tools.as_ref() {
@@ -914,6 +916,7 @@ mod tests {
         use super::super::types::{CacheControl, Message, MessagesRequest, SystemMessage};
         MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages: vec![Message {
@@ -1055,6 +1058,7 @@ mod tests {
         let cache = CacheMeter::new(None);
         let req = MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "x".to_string(),
             max_tokens: 8,
             messages: vec![Message {
@@ -1120,6 +1124,7 @@ mod tests {
             });
             MessagesRequest {
                 force_web_search_loop: false,
+                cache_control: None,
                 model: "claude-sonnet-4-5-20250929".to_string(),
                 max_tokens: 32,
                 messages: vec![Message {
@@ -1174,6 +1179,7 @@ mod tests {
         use super::super::types::MessagesRequest;
         MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages,
@@ -1320,6 +1326,45 @@ mod tests {
         assert_eq!(u2.cache_read, 0, "无 cache_control 不应模拟 cache 命中");
     }
 
+    #[test]
+    fn top_level_cache_control_enables_message_end_breakpoints() {
+        // 顶层自动缓存：没有任何 block 级断点也按 message-end 切段，次轮命中历史前缀。
+        let cache = CacheMeter::new(None);
+        let body = "lorem ipsum dolor sit amet ".repeat(80);
+        let auto = |msgs| {
+            let mut req = req_with_messages(msgs);
+            req.cache_control = Some(super::super::types::CacheControl {
+                cache_type: "ephemeral".to_string(),
+                ttl: None,
+            });
+            req
+        };
+        let u1 = compute_cache_usage(
+            &cache,
+            &auto(vec![
+                msg_with_cc("user", &body, false),
+                msg_with_cc("assistant", &body, false),
+                msg_with_cc("user", &body, false),
+            ]),
+            1,
+        );
+        assert!(u1.cache_covered_est > 0);
+        assert_eq!(u1.cache_read, 0);
+
+        let u2 = compute_cache_usage(
+            &cache,
+            &auto(vec![
+                msg_with_cc("user", &body, false),
+                msg_with_cc("assistant", &body, false),
+                msg_with_cc("user", &body, false),
+                msg_with_cc("assistant", &body, false),
+                msg_with_cc("user", &body, false),
+            ]),
+            1,
+        );
+        assert!(u2.cache_read > 0, "顶层 cache_control 应让历史前缀跨轮命中");
+    }
+
     /// 复现实测根因：system[0] 是每轮变化的动态头（无 cache_control），
     /// 其后是带 cache_control 的稳定大块。跳过动态头后，稳定前缀应跨轮命中。
     #[test]
@@ -1330,6 +1375,7 @@ mod tests {
 
         let make_req = |dyn_header: &str, msgs: Vec<Message>| MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-opus-4-8".to_string(),
             max_tokens: 64,
             messages: msgs,
@@ -1400,6 +1446,7 @@ mod tests {
         use super::super::types::{CacheControl, MessagesRequest, SystemMessage};
         let make = |billing: &str| MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-sonnet-4.6".to_string(),
             max_tokens: 64,
             messages: vec![msg_with_cc("user", "latest question", false)],
@@ -1470,6 +1517,7 @@ mod tests {
         let body = "conversation prefix that stays stable ".repeat(20);
         let make = |session: &str| MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-opus-4-8".to_string(),
             max_tokens: 64,
             messages: vec![
@@ -1540,6 +1588,7 @@ mod tests {
         let body = "conversation body ".repeat(15);
         let req = MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-opus-4-8".to_string(),
             max_tokens: 64,
             messages: vec![
@@ -1588,6 +1637,7 @@ mod tests {
         let history_text = "the quick brown fox jumps over the lazy dog";
         let req = MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "m".to_string(),
             max_tokens: 8,
             messages: vec![
@@ -1628,6 +1678,7 @@ mod tests {
 
         let make = |trailing: &str| MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "m".to_string(),
             max_tokens: 8,
             messages: vec![

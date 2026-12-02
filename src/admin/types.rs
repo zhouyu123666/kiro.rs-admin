@@ -624,6 +624,14 @@ pub struct QuotaResetRecoveryConfigResponse {
     pub enabled: bool,
 }
 
+/// 工具兼容模式配置（GET 响应 / PUT 请求共用）
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCompatibilityConfig {
+    /// `claude-code`：Claude Code 内置工具双向适配为 Kiro 内置工具；`raw`：原样透传
+    pub mode: crate::model::config::ToolCompatibilityMode,
+}
+
 /// 更新月度额度重置后自动恢复配置
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

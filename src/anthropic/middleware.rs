@@ -74,6 +74,15 @@ impl AppState {
         }
     }
 
+    /// 当前生效的工具兼容模式：有上游 provider 时实时读取（支持 Admin 热切换），
+    /// 否则用启动时的配置值。
+    pub fn tool_compatibility_mode(&self) -> crate::model::config::ToolCompatibilityMode {
+        self.kiro_provider
+            .as_ref()
+            .map(|provider| provider.token_manager().tool_compatibility_mode())
+            .unwrap_or(self.tool_compatibility_mode)
+    }
+
     /// 设置 KiroProvider
     pub fn with_kiro_provider(mut self, provider: Arc<KiroProvider>) -> Self {
         self.kiro_provider = Some(provider);

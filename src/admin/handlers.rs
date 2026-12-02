@@ -29,7 +29,7 @@ use super::{
         SetRetryPolicyRequest,
         SetUpdateConfigRequest, StartIdcLoginRequest, StartSocialLoginRequest, SuccessResponse,
         UpdateAdminKeyRequest, UpdateClientKeyRequest, UpdateCredentialRequest,
-        UpdateRefreshTokenRequest,
+        ToolCompatibilityConfig, UpdateRefreshTokenRequest,
     },
     usage_stats::{Range, StatsGranularity, StatsQueryWindow},
 };
@@ -646,6 +646,24 @@ pub async fn set_quota_reset_recovery_config(
     Json(payload): Json<SetQuotaResetRecoveryConfigRequest>,
 ) -> impl IntoResponse {
     match state.service.set_quota_reset_recovery_config(payload) {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
+/// GET /api/admin/config/tool-compatibility
+/// 获取工具兼容模式
+pub async fn get_tool_compatibility_mode(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(state.service.get_tool_compatibility_mode())
+}
+
+/// PUT /api/admin/config/tool-compatibility
+/// 热切换工具兼容模式
+pub async fn set_tool_compatibility_mode(
+    State(state): State<AdminState>,
+    Json(payload): Json<ToolCompatibilityConfig>,
+) -> impl IntoResponse {
+    match state.service.set_tool_compatibility_mode(payload) {
         Ok(response) => Json(response).into_response(),
         Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
     }

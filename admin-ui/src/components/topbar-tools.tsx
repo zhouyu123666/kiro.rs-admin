@@ -20,6 +20,7 @@ import {
   useLoadBalancingMode, useSetLoadBalancingMode,
   useAccountThrottleConfig, useSetAccountThrottleConfig,
   useQuotaResetRecoveryConfig, useSetQuotaResetRecoveryConfig,
+  useToolCompatibilityMode, useSetToolCompatibilityMode,
   useRetryPolicy, useSetRetryPolicy,
 } from '@/hooks/use-credentials'
 import { useUpdateCheck } from '@/hooks/use-update-check'
@@ -322,6 +323,7 @@ function CompactTools({ controls }: { controls: ToolControls }) {
         <RetryCompactItems controls={controls} />
         <ThrottleCompactItems {...throttleProps} />
         <QuotaResetRecoveryItems />
+        <ToolCompatibilityItems />
         <DropdownMenuLabel>模型</DropdownMenuLabel>
         <DropdownMenuItem onSelect={controls.openModelMappings}>
           <Shuffle />模型映射（请求时模型名转发）
@@ -668,6 +670,7 @@ function KeySettingsMenu({
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-72">
         <QuotaResetRecoveryItems />
+        <ToolCompatibilityItems />
         <DropdownMenuLabel>模型</DropdownMenuLabel>
         <DropdownMenuItem onSelect={onOpenModelMappings}>
           <Shuffle />模型映射（请求时模型名转发）
@@ -716,6 +719,50 @@ function QuotaResetRecoveryItems() {
           </div>
           <Switch
             checked={enabled}
+            disabled={isLoading || isPending}
+            onCheckedChange={handleToggle}
+          />
+        </div>
+      </div>
+    </>
+  )
+}
+
+/**
+ * 「工具兼容模式」开关（默认 Claude Code 适配）。
+ *
+ * 开启时把 Claude Code 内置工具（Write/Edit/Bash/Read…）双向适配为 Kiro 内置工具；
+ * 关闭即 raw 模式，原样透传客户端工具名和 schema。切换后新请求立即生效并写入 config.json。
+ */
+function ToolCompatibilityItems() {
+  const { data, isLoading } = useToolCompatibilityMode()
+  const { mutate, isPending } = useSetToolCompatibilityMode()
+  const claudeCode = (data?.mode ?? 'claude-code') === 'claude-code'
+
+  const handleToggle = (next: boolean) => {
+    mutate({ mode: next ? 'claude-code' : 'raw' }, {
+      onSuccess: () => toast.success(next ? '已切换为 Claude Code 工具适配' : '已切换为 raw 透传'),
+      onError: (err) => toast.error(`保存失败: ${extractErrorMessage(err)}`),
+    })
+  }
+
+  return (
+    <>
+      <DropdownMenuLabel>工具兼容模式</DropdownMenuLabel>
+      <div className="px-2 pb-2">
+        <div className="flex items-center justify-between gap-2 rounded-md bg-secondary/40 px-2.5 py-2">
+          <div className="text-xs">
+            <div className="font-medium text-foreground">
+              {isLoading ? '加载中…' : claudeCode ? 'Claude Code 适配' : 'raw 透传'}
+            </div>
+            <div className="text-muted-foreground leading-snug">
+              {claudeCode
+                ? 'Claude Code 内置工具名与入参映射为 Kiro 内置工具'
+                : '工具名和 schema 原样透传，适合非 Claude Code 客户端或排障'}
+            </div>
+          </div>
+          <Switch
+            checked={claudeCode}
             disabled={isLoading || isPending}
             onCheckedChange={handleToggle}
           />

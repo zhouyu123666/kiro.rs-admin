@@ -26,6 +26,17 @@ pub struct ChatCompletionRequest {
     pub reasoning: Option<Value>,
     pub stream_options: Option<StreamOptions>,
     pub prompt_cache_key: Option<String>,
+    /// 顶层 cache_control：缺省开启自动缓存；显式 null / false / {"type":"none"} 关闭。
+    /// 用 `deserialize_present_cache_control` 区分"字段缺省"和"显式 null"。
+    #[serde(default, deserialize_with = "deserialize_present_cache_control")]
+    pub cache_control: Option<Value>,
+}
+
+fn deserialize_present_cache_control<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -45,6 +56,9 @@ pub struct OpenAIMessage {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// 消息级 cache_control：落到该消息最后一个 content block 上。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -77,6 +91,8 @@ pub struct OpenAITool {
     pub tools: Vec<OpenAITool>,
     pub namespace: Option<String>,
     pub format: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -84,6 +100,8 @@ pub struct OpenAIToolFunction {
     pub name: String,
     pub description: Option<String>,
     pub parameters: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -242,6 +260,7 @@ pub fn chat_to_anthropic_with_metadata(
             thinking,
             output_config,
             metadata,
+            cache_control: resolve_top_cache_control(req.cache_control.as_ref()),
             force_web_search_loop,
         },
         openai_messages: req.messages.clone(),
@@ -263,6 +282,7 @@ pub fn responses_to_chat_request(
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 name: None,
+                cache_control: None,
             });
         }
     }
@@ -304,6 +324,8 @@ pub fn responses_to_chat_request(
         reasoning: req.reasoning.clone(),
         stream_options: None,
         prompt_cache_key: req.prompt_cache_key.clone(),
+        // Responses 协议没有 Anthropic 风格的断点；顶层自动缓存由 handler 在会话可解析时开启。
+        cache_control: Some(Value::Null),
     })
 }
 
@@ -326,6 +348,7 @@ pub fn responses_input_to_messages(
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                     name: None,
+                    cache_control: None,
                 }])
             }
         }
@@ -369,6 +392,7 @@ fn response_input_item_to_messages(
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 name: None,
+                cache_control: None,
             }])
         }
         "message" => {
@@ -379,6 +403,7 @@ fn response_input_item_to_messages(
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 name: None,
+                cache_control: None,
             }])
         }
         "input_text" | "text" => Ok(text_item_to_user_message(obj)),
@@ -388,6 +413,7 @@ fn response_input_item_to_messages(
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
+            cache_control: None,
         }]),
         "output_text" => Ok(vec![OpenAIMessage {
             role: "assistant".to_string(),
@@ -400,6 +426,7 @@ fn response_input_item_to_messages(
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
+            cache_control: None,
         }]),
         "function_call" => {
             let id = first_string(obj, &["call_id", "id"]);
@@ -427,6 +454,7 @@ fn response_input_item_to_messages(
                 }],
                 tool_call_id: None,
                 name: None,
+                cache_control: None,
             }])
         }
         "custom_tool_call" => {
@@ -447,6 +475,7 @@ fn response_input_item_to_messages(
                 }],
                 tool_call_id: None,
                 name: None,
+                cache_control: None,
             }])
         }
         "function_call_output" | "custom_tool_call_output" | "tool_result" => Ok(vec![OpenAIMessage {
@@ -455,6 +484,7 @@ fn response_input_item_to_messages(
             tool_calls: Vec::new(),
             tool_call_id: first_string(obj, &["call_id", "tool_call_id"]),
             name: None,
+            cache_control: None,
         }]),
         _ if !role.is_empty() => Ok(vec![OpenAIMessage {
             role: role.to_string(),
@@ -462,6 +492,7 @@ fn response_input_item_to_messages(
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
+            cache_control: None,
         }]),
         _ => Ok(Vec::new()),
     }
@@ -482,6 +513,7 @@ fn text_item_to_user_message(obj: &Map<String, Value>) -> Vec<OpenAIMessage> {
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
+            cache_control: None,
         }]
     }
 }
@@ -516,6 +548,62 @@ pub fn append_openai_messages(
     out
 }
 
+/// 解析任意 JSON 形式的 cache_control：对象按 CacheControl 解析；`true` 视为 ephemeral。
+fn parse_cache_control(val: Option<&Value>) -> Option<CacheControl> {
+    let val = val?;
+    if let Ok(cc) = serde_json::from_value::<CacheControl>(val.clone()) {
+        return Some(cc);
+    }
+    if val.as_bool() == Some(true) {
+        return Some(ephemeral_cache_control());
+    }
+    None
+}
+
+fn ephemeral_cache_control() -> CacheControl {
+    CacheControl {
+        cache_type: "ephemeral".to_string(),
+        ttl: None,
+    }
+}
+
+fn cache_control_value(val: Option<&Value>) -> Option<Value> {
+    parse_cache_control(val).and_then(|cc| serde_json::to_value(cc).ok())
+}
+
+/// 解析 Chat Completions 顶层 cache_control。字段缺省时默认开启自动缓存（与 OpenAI
+/// 隐式 prompt caching 对齐）；显式 null / false / {"type":"none"} 关闭。
+fn resolve_top_cache_control(val: Option<&Value>) -> Option<CacheControl> {
+    match val {
+        None | Some(Value::Bool(true)) => Some(ephemeral_cache_control()),
+        Some(Value::Null) | Some(Value::Bool(false)) => None,
+        Some(v @ Value::Object(_)) => serde_json::from_value::<CacheControl>(v.clone())
+            .ok()
+            .filter(|cc| !cc.cache_type.eq_ignore_ascii_case("none")),
+        _ => None,
+    }
+}
+
+/// 消息级 cache_control 落到该消息最后一个 content block；字符串内容先转成单个 text block。
+/// 已有 block 级断点时不覆盖。
+fn apply_message_cache_control(content: &mut Value, cache_control: Option<&Value>) {
+    let Some(cc) = cache_control_value(cache_control) else {
+        return;
+    };
+    if let Value::String(text) = content {
+        if text.is_empty() {
+            return;
+        }
+        *content = json!([{"type": "text", "text": std::mem::take(text)}]);
+    }
+    if let Value::Array(blocks) = content
+        && let Some(last) = blocks.last_mut()
+        && last.get("cache_control").is_none()
+    {
+        last["cache_control"] = cc;
+    }
+}
+
 fn split_chat_messages(
     messages: &[OpenAIMessage],
 ) -> Result<(Option<Vec<SystemMessage>>, Vec<Message>), OpenAIConversionError> {
@@ -539,27 +627,64 @@ fn split_chat_messages(
 
         match msg.role.as_str() {
             "system" | "developer" => {
-                let text = content_to_text(msg.content.as_ref().unwrap_or(&Value::Null));
-                if !text.trim().is_empty() {
-                    system.push(SystemMessage {
-                        text,
-                        cache_control: None,
-                    });
+                let msg_cc = parse_cache_control(msg.cache_control.as_ref());
+                match msg.content.as_ref() {
+                    // 数组形式按 part 保留各自的 cache_control；消息级断点落到最后一段。
+                    Some(Value::Array(parts)) => {
+                        let first = system.len();
+                        for part in parts {
+                            let text = content_to_text(part);
+                            if !text.trim().is_empty() {
+                                system.push(SystemMessage {
+                                    text,
+                                    cache_control: parse_cache_control(part.get("cache_control")),
+                                });
+                            }
+                        }
+                        if let Some(last) = system[first..].last_mut()
+                            && last.cache_control.is_none()
+                        {
+                            last.cache_control = msg_cc;
+                        }
+                    }
+                    content => {
+                        let text = content_to_text(content.unwrap_or(&Value::Null));
+                        if !text.trim().is_empty() {
+                            system.push(SystemMessage {
+                                text,
+                                cache_control: msg_cc,
+                            });
+                        }
+                    }
                 }
             }
-            "user" => out.push(Message {
-                role: "user".to_string(),
-                content: openai_content_to_anthropic(msg.content.as_ref())?,
-            }),
-            "assistant" => out.push(Message {
-                role: "assistant".to_string(),
-                content: assistant_content_to_anthropic(msg)?,
-            }),
-            "tool" => pending_tool_results.push(json!({
-                "type": "tool_result",
-                "tool_use_id": msg.tool_call_id.clone().unwrap_or_default(),
-                "content": tool_result_content(msg.content.as_ref())?
-            })),
+            "user" => {
+                let mut content = openai_content_to_anthropic(msg.content.as_ref())?;
+                apply_message_cache_control(&mut content, msg.cache_control.as_ref());
+                out.push(Message {
+                    role: "user".to_string(),
+                    content,
+                })
+            }
+            "assistant" => {
+                let mut content = assistant_content_to_anthropic(msg)?;
+                apply_message_cache_control(&mut content, msg.cache_control.as_ref());
+                out.push(Message {
+                    role: "assistant".to_string(),
+                    content,
+                })
+            }
+            "tool" => {
+                let mut block = json!({
+                    "type": "tool_result",
+                    "tool_use_id": msg.tool_call_id.clone().unwrap_or_default(),
+                    "content": tool_result_content(msg.content.as_ref())?
+                });
+                if let Some(cc) = cache_control_value(msg.cache_control.as_ref()) {
+                    block["cache_control"] = cc;
+                }
+                pending_tool_results.push(block);
+            }
             other => {
                 tracing::debug!("忽略不支持的 OpenAI message role: {}", other);
             }
@@ -649,6 +774,22 @@ fn content_to_text_blocks(content: Option<&Value>) -> Result<Vec<Value>, OpenAIC
 }
 
 fn append_content_part(blocks: &mut Vec<Value>, part: &Value) -> Result<(), OpenAIConversionError> {
+    let before = blocks.len();
+    append_content_part_inner(blocks, part)?;
+    // part 级 cache_control 随转换后的 block 一起保留
+    if blocks.len() > before
+        && let Some(cc) = cache_control_value(part.get("cache_control"))
+        && let Some(last) = blocks.last_mut()
+    {
+        last["cache_control"] = cc;
+    }
+    Ok(())
+}
+
+fn append_content_part_inner(
+    blocks: &mut Vec<Value>,
+    part: &Value,
+) -> Result<(), OpenAIConversionError> {
     let Some(obj) = part.as_object() else {
         return Ok(());
     };
@@ -855,13 +996,18 @@ fn convert_openai_tool_entries(
                         namespace: namespace.map(str::to_string),
                     },
                 );
+                let cache_control = parse_cache_control(tool.cache_control.as_ref()).or_else(|| {
+                    tool.function
+                        .as_ref()
+                        .and_then(|f| parse_cache_control(f.cache_control.as_ref()))
+                });
                 out.push(Tool {
                     tool_type: None,
                     name: flat,
                     description,
                     input_schema,
                     max_uses: None,
-                    cache_control: None::<CacheControl>,
+                    cache_control,
                 });
             }
             other => tracing::warn!(tool_type = %other, "忽略不支持的 OpenAI 工具类型"),
@@ -961,6 +1107,7 @@ fn openai_reasoning_to_anthropic(
                 None,
                 Some(OutputConfig {
                     effort: "none".to_string(),
+                    format: None,
                 }),
             )
         } else {
@@ -984,6 +1131,7 @@ fn openai_reasoning_to_anthropic(
         }),
         Some(OutputConfig {
             effort: normalized_effort.to_string(),
+            format: None,
         }),
     )
 }
@@ -1271,6 +1419,7 @@ pub fn assistant_message_for_history(parts: &AssistantParts) -> OpenAIMessage {
         tool_calls: parts.tool_calls.clone(),
         tool_call_id: None,
         name: None,
+        cache_control: None,
     }
 }
 

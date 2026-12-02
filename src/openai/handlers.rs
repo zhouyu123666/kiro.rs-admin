@@ -70,6 +70,7 @@ pub async fn post_chat_completions(
     let anthropic_response = post_messages(
         State(state),
         Extension(key_ctx),
+        headers,
         JsonExtractor(converted.anthropic),
     )
     .await;
@@ -110,10 +111,13 @@ pub async fn post_responses(
         Ok(req) => req,
         Err(e) => return conversion_error(e),
     };
-    let converted = match chat_to_anthropic_with_metadata(&chat_req, metadata) {
+    let mut converted = match chat_to_anthropic_with_metadata(&chat_req, metadata) {
         Ok(converted) => converted,
         Err(e) => return conversion_error(e),
     };
+    // Responses 协议没有 block 断点（Codex 只发稳定的 prompt_cache_key）。会话可解析时
+    // 合成顶层自动断点，恢复本地缓存计量；该字段不会转发给 Kiro。
+    enable_responses_auto_cache(&mut converted.anthropic);
 
     let response_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
     let created_at = unix_ts();
@@ -126,6 +130,7 @@ pub async fn post_responses(
     let anthropic_response = post_messages(
         State(state),
         Extension(key_ctx),
+        headers,
         JsonExtractor(converted.anthropic),
     )
     .await;
@@ -162,7 +167,16 @@ pub async fn post_responses(
     }
 }
 
-pub(super) fn resolve_session_metadata(
+fn enable_responses_auto_cache(req: &mut crate::anthropic::types::MessagesRequest) {
+    if req.metadata.is_some() && req.cache_control.is_none() {
+        req.cache_control = Some(crate::anthropic::types::CacheControl {
+            cache_type: "ephemeral".to_string(),
+            ttl: None,
+        });
+    }
+}
+
+pub(crate) fn resolve_session_metadata(
     prompt_cache_key: Option<&str>,
     headers: &HeaderMap,
 ) -> Option<crate::anthropic::types::Metadata> {
@@ -171,13 +185,21 @@ pub(super) fn resolve_session_metadata(
         headers
             .get("x-session-affinity")
             .and_then(|value| value.to_str().ok()),
+        // pi-ai 在 compat.sessionAffinityFormat = "openrouter" 时改用 x-session-id
+        headers
+            .get("x-session-id")
+            .and_then(|value| value.to_str().ok()),
         headers
             .get("x-client-request-id")
             .and_then(|value| value.to_str().ok()),
         headers.get("session_id").and_then(|value| value.to_str().ok()),
     ];
     candidates.into_iter().flatten().find_map(|candidate| {
-        let raw_uuid = candidate.strip_prefix("session_").unwrap_or(candidate);
+        // Claude Code/Codex 写 "session_<uuid>"；pi-ai 系客户端写 "session-<uuid>"
+        let raw_uuid = candidate
+            .strip_prefix("session_")
+            .or_else(|| candidate.strip_prefix("session-"))
+            .unwrap_or(candidate);
         let uuid = uuid::Uuid::parse_str(raw_uuid).ok()?;
         Some(crate::anthropic::types::Metadata {
             user_id: Some(format!("session_{uuid}")),
@@ -2073,6 +2095,7 @@ mod tests {
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
+            cache_control: None,
         }];
         let req: ResponsesRequest = serde_json::from_value(json!({
             "model": "claude-sonnet-4.5",
@@ -2488,5 +2511,100 @@ mod tests {
         let body = block_on_json(response);
         assert_eq!(body["status"], "completed");
         assert!(body.get("incomplete_details").is_none());
+    }
+
+    fn chat_request(v: Value) -> ChatCompletionRequest {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn chat_top_level_cache_control_defaults_on_and_can_be_disabled() {
+        let base = json!({"model": "claude-sonnet-4.5", "messages": [{"role": "user", "content": "hi"}]});
+        let on = chat_to_anthropic(&chat_request(base.clone())).unwrap();
+        assert_eq!(on.anthropic.cache_control.unwrap().cache_type, "ephemeral");
+
+        for off in [json!(null), json!(false), json!({"type": "none"})] {
+            let mut v = base.clone();
+            v["cache_control"] = off.clone();
+            let converted = chat_to_anthropic(&chat_request(v)).unwrap();
+            assert!(converted.anthropic.cache_control.is_none(), "{off}");
+        }
+
+        let mut v = base.clone();
+        v["cache_control"] = json!({"type": "ephemeral", "ttl": "1h"});
+        let converted = chat_to_anthropic(&chat_request(v)).unwrap();
+        assert_eq!(converted.anthropic.cache_control.unwrap().ttl.as_deref(), Some("1h"));
+    }
+
+    #[test]
+    fn chat_message_block_and_tool_cache_control_are_forwarded() {
+        let converted = chat_to_anthropic(&chat_request(json!({
+            "model": "claude-sonnet-4.5",
+            "messages": [
+                {"role": "system", "content": [
+                    {"type": "text", "text": "dynamic header"},
+                    {"type": "text", "text": "stable rules", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+                ]},
+                {"role": "developer", "content": "dev note", "cache_control": {"type": "ephemeral"}},
+                {"role": "user", "content": "question", "cache_control": {"type": "ephemeral"}},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+                ], "cache_control": true},
+                {"role": "tool", "tool_call_id": "call_1", "content": "result", "cache_control": {"type": "ephemeral"}},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "a"},
+                    {"type": "text", "text": "b", "cache_control": {"type": "ephemeral"}}
+                ]}
+            ],
+            "tools": [
+                {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}, "cache_control": {"type": "ephemeral"}}
+            ]
+        })))
+        .unwrap()
+        .anthropic;
+
+        let system = converted.system.unwrap();
+        assert_eq!(system.len(), 3);
+        assert!(system[0].cache_control.is_none());
+        assert_eq!(system[1].cache_control.as_ref().unwrap().ttl.as_deref(), Some("1h"));
+        assert!(system[2].cache_control.is_some());
+
+        let messages = &converted.messages;
+        assert_eq!(messages[0].content[0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(messages[1].content.as_array().unwrap().last().unwrap()["type"], "tool_use");
+        assert_eq!(messages[1].content.as_array().unwrap().last().unwrap()["cache_control"]["type"], "ephemeral");
+        assert_eq!(messages[2].content[0]["type"], "tool_result");
+        assert_eq!(messages[2].content[0]["cache_control"]["type"], "ephemeral");
+        assert!(messages[3].content[0].get("cache_control").is_none());
+        assert_eq!(messages[3].content[1]["cache_control"]["type"], "ephemeral");
+
+        assert!(converted.tools.unwrap()[0].cache_control.is_some());
+    }
+
+    #[test]
+    fn responses_auto_cache_requires_session() {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4.5",
+            "input": "hi"
+        }))
+        .unwrap();
+        let chat = responses_to_chat_request(&req, Vec::new()).unwrap();
+        let mut without = chat_to_anthropic(&chat).unwrap().anthropic;
+        assert!(without.cache_control.is_none());
+        super::enable_responses_auto_cache(&mut without);
+        assert!(without.cache_control.is_none());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-session-id",
+            "8f14e45f-ceea-467a-a9f4-5f0a2b8e2c11".parse().unwrap(),
+        );
+        let metadata = resolve_session_metadata(None, &headers);
+        assert!(metadata.is_some());
+        let mut with = super::super::types::chat_to_anthropic_with_metadata(&chat, metadata)
+            .unwrap()
+            .anthropic;
+        super::enable_responses_auto_cache(&mut with);
+        assert_eq!(with.cache_control.unwrap().cache_type, "ephemeral");
     }
 }

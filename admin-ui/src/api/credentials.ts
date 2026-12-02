@@ -552,6 +552,26 @@ export async function setQuotaResetRecoveryConfig(
   return data
 }
 
+export type ToolCompatibilityMode = 'claude-code' | 'raw'
+
+export interface ToolCompatibilityConfig {
+  mode: ToolCompatibilityMode
+}
+
+// 获取工具兼容模式
+export async function getToolCompatibilityMode(): Promise<ToolCompatibilityConfig> {
+  const { data } = await api.get<ToolCompatibilityConfig>('/config/tool-compatibility')
+  return data
+}
+
+// 热切换工具兼容模式
+export async function setToolCompatibilityMode(
+  config: ToolCompatibilityConfig,
+): Promise<ToolCompatibilityConfig> {
+  const { data } = await api.put<ToolCompatibilityConfig>('/config/tool-compatibility', config)
+  return data
+}
+
 export interface LogGovernanceConfig {
   traceEnabled: boolean
   traceRetentionDays: number

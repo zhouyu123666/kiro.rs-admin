@@ -192,6 +192,13 @@ pub(crate) fn merge_models(upstream: &[UpstreamModel], static_models: Vec<Model>
                 .unwrap_or_else(|| infer_owner(&up.model_id).to_string()),
             display_name,
             model_type: "chat".to_string(),
+            context_window: up
+                .token_limits
+                .as_ref()
+                .and_then(|limits| limits.max_input_tokens)
+                .and_then(|limit| i32::try_from(limit).ok())
+                .filter(|limit| *limit > 0)
+                .unwrap_or_else(|| super::converter::get_context_window_size(&up.model_id)),
             max_tokens: base.map(|m| m.max_tokens).unwrap_or(DEFAULT_MAX_TOKENS),
         };
         if up.model_id.to_ascii_lowercase().starts_with("claude-")
@@ -249,6 +256,25 @@ mod tests {
 
     fn ids(models: &[Model]) -> Vec<&str> {
         models.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    #[test]
+    fn context_window_prefers_upstream_max_input_tokens() {
+        let mut with_limit = up("claude-opus-4.8", None);
+        with_limit.token_limits = Some(crate::kiro::model::available_models::TokenLimits {
+            max_input_tokens: Some(321_000),
+        });
+        let models = merge_models(
+            &[with_limit, up("grok-4.7", None)],
+            crate::anthropic::handlers::available_models(),
+        );
+        let window = |id: &str| models.iter().find(|m| m.id == id).unwrap().context_window;
+        assert_eq!(window("claude-opus-4-8"), 321_000);
+        assert_eq!(window("claude-opus-4-8-thinking"), 321_000);
+        // 上游没给 tokenLimits 时回退本地估算表
+        assert_eq!(window("grok-4.7"), 500_000);
+        let json = serde_json::to_value(&models[0]).unwrap();
+        assert!(json.get("context_window").is_some());
     }
 
     #[test]

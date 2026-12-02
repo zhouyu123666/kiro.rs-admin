@@ -723,6 +723,7 @@ mod tests {
 
         let req = MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-sonnet-4".to_string(),
             max_tokens: 1024,
             messages: vec![Message {
@@ -754,6 +755,7 @@ mod tests {
 
         let req = MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-sonnet-4".to_string(),
             max_tokens: 1024,
             messages: vec![Message {
@@ -797,6 +799,7 @@ mod tests {
 
         let req = MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-sonnet-4".to_string(),
             max_tokens: 1024,
             messages: vec![Message {
@@ -841,6 +844,7 @@ mod tests {
 
         let req = MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-sonnet-4".to_string(),
             max_tokens: 1024,
             messages: vec![Message {
@@ -870,6 +874,7 @@ mod tests {
 
         let req = MessagesRequest {
             force_web_search_loop: false,
+            cache_control: None,
             model: "claude-sonnet-4".to_string(),
             max_tokens: 1024,
             messages: vec![Message {

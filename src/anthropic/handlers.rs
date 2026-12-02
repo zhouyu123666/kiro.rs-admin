@@ -17,7 +17,7 @@ use axum::{
     Json as JsonExtractor,
     body::Body,
     extract::{Extension, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Json, Response},
 };
 use bytes::Bytes;
@@ -36,6 +36,10 @@ use super::stream::{
 use super::types::{
     CountTokensRequest, CountTokensResponse, ErrorResponse, MessagesRequest, Model, ModelsResponse,
     OutputConfig, Thinking,
+};
+use super::structured_rewrite::{
+    StructuredCollector, append_schema_instruction, inject_system_instruction,
+    rewrite_message_json, split_initial_events,
 };
 use super::websearch;
 
@@ -482,6 +486,7 @@ pub(crate) fn available_models() -> Vec<Model> {
         owned_by: owned_by.to_string(),
         display_name: display_name.to_string(),
         model_type: "chat".to_string(),
+        context_window: super::converter::get_context_window_size(id),
         max_tokens,
     };
 
@@ -544,6 +549,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Opus 5.5".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-opus-5.5"),
             max_tokens: 64000,
         },
         Model {
@@ -553,6 +559,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Opus 5.5 (Thinking)".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-opus-5.5-thinking"),
             max_tokens: 64000,
         },
         Model {
@@ -562,6 +569,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Opus 5.5".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-opus-5-5"),
             max_tokens: 64000,
         },
         Model {
@@ -571,6 +579,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Opus 5.5 (Thinking)".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-opus-5-5-thinking"),
             max_tokens: 64000,
         },
         Model {
@@ -580,6 +589,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Sonnet 5.5".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-sonnet-5-5"),
             max_tokens: 64000,
         },
         Model {
@@ -589,6 +599,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Sonnet 5.5 (Thinking)".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-sonnet-5-5-thinking"),
             max_tokens: 64000,
         },
         Model {
@@ -598,6 +609,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Haiku 5.5".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-haiku-5-5"),
             max_tokens: 64000,
         },
         Model {
@@ -607,6 +619,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Haiku 5.5 (Thinking)".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-haiku-5-5-thinking"),
             max_tokens: 64000,
         },
         Model {
@@ -616,6 +629,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Opus 5".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-opus-5"),
             max_tokens: 64000,
         },
         Model {
@@ -625,6 +639,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Opus 5 (Thinking)".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-opus-5-thinking"),
             max_tokens: 64000,
         },
         Model {
@@ -634,6 +649,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Sonnet 5".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-sonnet-5"),
             max_tokens: 64000,
         },
         Model {
@@ -643,6 +659,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Sonnet 5 (Thinking)".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-sonnet-5-thinking"),
             max_tokens: 64000,
         },
         Model {
@@ -652,6 +669,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Opus 4.8".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-opus-4-8"),
             max_tokens: 64000,
         },
         Model {
@@ -661,6 +679,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Opus 4.8 (Thinking)".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-opus-4-8-thinking"),
             max_tokens: 64000,
         },
         Model {
@@ -670,6 +689,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Opus 4.7".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-opus-4-7"),
             max_tokens: 64000,
         },
         Model {
@@ -679,6 +699,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Opus 4.7 (Thinking)".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-opus-4-7-thinking"),
             max_tokens: 64000,
         },
         Model {
@@ -688,6 +709,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Opus 4.6".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-opus-4-6"),
             max_tokens: 64000,
         },
         Model {
@@ -697,6 +719,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Opus 4.6 (Thinking)".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-opus-4-6-thinking"),
             max_tokens: 64000,
         },
         Model {
@@ -706,6 +729,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Sonnet 4.6".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-sonnet-4-6"),
             max_tokens: 64000,
         },
         Model {
@@ -715,6 +739,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Sonnet 4.6 (Thinking)".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-sonnet-4-6-thinking"),
             max_tokens: 64000,
         },
         Model {
@@ -724,6 +749,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Opus 4.5".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-opus-4-5-20251101"),
             max_tokens: 64000,
         },
         Model {
@@ -733,6 +759,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Opus 4.5 (Thinking)".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-opus-4-5-20251101-thinking"),
             max_tokens: 64000,
         },
         Model {
@@ -742,6 +769,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Sonnet 4.5".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-sonnet-4-5-20250929"),
             max_tokens: 64000,
         },
         Model {
@@ -751,6 +779,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Sonnet 4.5 (Thinking)".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-sonnet-4-5-20250929-thinking"),
             max_tokens: 64000,
         },
         Model {
@@ -760,6 +789,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Haiku 4.5".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-haiku-4-5-20251001"),
             max_tokens: 64000,
         },
         Model {
@@ -769,6 +799,7 @@ pub(crate) fn available_models() -> Vec<Model> {
             owned_by: "anthropic".to_string(),
             display_name: "Claude Haiku 4.5 (Thinking)".to_string(),
             model_type: "chat".to_string(),
+            context_window: super::converter::get_context_window_size("claude-haiku-4-5-20251001-thinking"),
             max_tokens: 64000,
         },
     ];
@@ -799,8 +830,10 @@ pub async fn get_models(State(state): State<AppState>) -> impl IntoResponse {
 pub async fn post_messages(
     State(state): State<AppState>,
     Extension(key_ctx): Extension<KeyContext>,
+    headers: HeaderMap,
     JsonExtractor(mut payload): JsonExtractor<MessagesRequest>,
 ) -> Response {
+    fill_session_metadata_from_headers(&mut payload, &headers);
     // Count the image budget on inbound to provide precise diagnostics for later context-window-full errors
     let img_stats = count_image_budget(&payload);
     tracing::info!(
@@ -840,6 +873,8 @@ pub async fn post_messages(
 
     // 检测模型名是否包含 "thinking" 后缀，若包含则覆写 thinking 配置
     override_thinking_from_model_name(&mut payload);
+
+    warn_structured_output_with_web_search(&payload);
 
     // 检查是否为 WebSearch 请求
     if websearch::has_web_search_tool(&payload) {
@@ -883,14 +918,17 @@ pub async fn post_messages(
             hook,
             payload_stream,
             key_ctx.group.clone(),
-            state.tool_compatibility_mode,
+            state.tool_compatibility_mode(),
         )
         .await;
     }
 
+    // output_config.format=json_schema：Kiro 无原生字段，注入 schema 指令，响应侧再提取改写。
+    let structured_schema = inject_system_instruction(&mut payload);
+
     // 转换请求
     let stage_convert_start = Instant::now();
-    let conversion_result = match convert_request_with_mode(&payload, state.tool_compatibility_mode)
+    let conversion_result = match convert_request_with_mode(&payload, state.tool_compatibility_mode())
     {
         Ok(result) => result,
         Err(e) => {
@@ -1020,6 +1058,7 @@ pub async fn post_messages(
             hook,
             tracer,
             key_ctx.group.clone(),
+            structured_schema,
         )
         .await
     } else {
@@ -1036,6 +1075,7 @@ pub async fn post_messages(
             hook,
             tracer,
             key_ctx.group.clone(),
+            structured_schema,
         )
         .await
     }
@@ -1055,6 +1095,7 @@ async fn handle_stream_request(
     hook: UsageRecordHook,
     tracer: std::sync::Arc<RequestTracer>,
     group: Option<String>,
+    structured_schema: Option<serde_json::Value>,
 ) -> Response {
     // 调用 Kiro API（支持多凭据故障转移）
     let call_result = match provider
@@ -1099,9 +1140,18 @@ async fn handle_stream_request(
 
     // 生成初始事件
     let initial_events = ctx.generate_initial_events();
+    let structured = structured_schema.map(|schema| StructuredCollector::new(schema, model));
 
     // 创建 SSE 流
-    let stream = create_sse_stream(response, ctx, initial_events, hook, credential_id, tracer);
+    let stream = create_sse_stream(
+        response,
+        ctx,
+        initial_events,
+        hook,
+        credential_id,
+        tracer,
+        structured,
+    );
 
     // 返回 SSE 响应
     Response::builder()
@@ -1152,7 +1202,17 @@ fn create_sse_stream(
     hook: UsageRecordHook,
     credential_id: u64,
     tracer: std::sync::Arc<RequestTracer>,
+    mut structured: Option<StructuredCollector>,
 ) -> impl Stream<Item = Result<Bytes, Infallible>> {
+    // 结构化输出模式：只先发 message_start，其余初始事件与后续内容缓冲到流结束再改写发出。
+    let initial_events = match structured.as_mut() {
+        Some(collector) => {
+            let (sent, held) = split_initial_events(initial_events);
+            collector.hold(held);
+            sent
+        }
+        None => initial_events,
+    };
     // 先发送初始事件
     let initial_stream = stream::iter(
         initial_events
@@ -1164,8 +1224,8 @@ fn create_sse_stream(
     let body_stream = response.bytes_stream();
 
     let processing_stream = stream::unfold(
-        (body_stream, ctx, EventStreamDecoder::new(), false, interval(Duration::from_secs(PING_INTERVAL_SECS)), hook, credential_id, tracer, 0u64),
-        |(mut body_stream, mut ctx, mut decoder, finished, mut ping_interval, hook, credential_id, tracer, mut sent_bytes)| async move {
+        (body_stream, ctx, EventStreamDecoder::new(), false, interval(Duration::from_secs(PING_INTERVAL_SECS)), hook, credential_id, tracer, 0u64, structured),
+        |(mut body_stream, mut ctx, mut decoder, finished, mut ping_interval, hook, credential_id, tracer, mut sent_bytes, mut structured)| async move {
             if finished {
                 return None;
             }
@@ -1196,7 +1256,17 @@ fn create_sse_stream(
                                     }
                                 }
                             }
-                            tracer.mark_first_content(&events);
+                            // 结构化模式下内容被缓冲，首字时间在流末真正发出时再记
+                            let events = match structured.as_mut() {
+                                Some(collector) => {
+                                    collector.hold(events);
+                                    Vec::new()
+                                }
+                                None => {
+                                    tracer.mark_first_content(&events);
+                                    events
+                                }
+                            };
 
                             // 转换为 SSE 字节流
                             let bytes: Vec<Result<Bytes, Infallible>> = events
@@ -1204,12 +1274,17 @@ fn create_sse_stream(
                                 .map(|e| Ok(Bytes::from(e.to_sse_string())))
                                 .collect();
 
-                            Some((stream::iter(bytes), (body_stream, ctx, decoder, false, ping_interval, hook, credential_id, tracer, sent_bytes)))
+                            Some((stream::iter(bytes), (body_stream, ctx, decoder, false, ping_interval, hook, credential_id, tracer, sent_bytes, structured)))
                         }
                         Some(Err(e)) => {
                             tracing::error!("读取响应流失败: {}", e);
-                            // 发送最终事件并结束（记为 error）
-                            let final_events = ctx.generate_interrupted_final_events();
+                            // 发送最终事件并结束（记为 error）。
+                            // 结构化模式下已缓冲的事件按原顺序放在前面，不做改写。
+                            let mut final_events = structured
+                                .as_mut()
+                                .map(StructuredCollector::take_unchanged)
+                                .unwrap_or_default();
+                            final_events.extend(ctx.generate_interrupted_final_events());
                             record_stream_usage(&hook, &ctx, credential_id, "error");
                             // 已开始返回内容后上游断流：标记为 interrupted，带已发送字节数
                             tracer.finalize(
@@ -1223,12 +1298,16 @@ fn create_sse_stream(
                                 .into_iter()
                                 .map(|e| Ok(Bytes::from(e.to_sse_string())))
                                 .collect();
-                            Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval, hook, credential_id, tracer, sent_bytes)))
+                            Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval, hook, credential_id, tracer, sent_bytes, structured)))
                         }
                         None => {
                             // 流结束，发送最终事件（generate_final_events 内部会 finish()
                             // 累积器，据此判定是否有半截 / 非法工具调用 JSON）。
                             let final_events = ctx.generate_final_events();
+                            let final_events = match structured.as_mut() {
+                                Some(collector) => collector.finish(final_events),
+                                None => final_events,
+                            };
                             tracer.mark_first_content(&final_events);
                             if let Some(message) = ctx.tool_stream_refusal_message() {
                                 // 拒答打断了参数已逐片转发的工具调用：以 error 结束，不记成功。
@@ -1275,7 +1354,7 @@ fn create_sse_stream(
                                 .into_iter()
                                 .map(|e| Ok(Bytes::from(e.to_sse_string())))
                                 .collect();
-                            Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval, hook, credential_id, tracer, sent_bytes)))
+                            Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval, hook, credential_id, tracer, sent_bytes, structured)))
                         }
                     }
                 }
@@ -1283,7 +1362,7 @@ fn create_sse_stream(
                 _ = ping_interval.tick() => {
                     tracing::trace!("发送 ping 保活事件");
                     let bytes: Vec<Result<Bytes, Infallible>> = vec![Ok(create_ping_sse())];
-                    Some((stream::iter(bytes), (body_stream, ctx, decoder, false, ping_interval, hook, credential_id, tracer, sent_bytes)))
+                    Some((stream::iter(bytes), (body_stream, ctx, decoder, false, ping_interval, hook, credential_id, tracer, sent_bytes, structured)))
                 }
             }
         },
@@ -1344,6 +1423,7 @@ async fn handle_non_stream_request(
     hook: UsageRecordHook,
     tracer: std::sync::Arc<RequestTracer>,
     group: Option<String>,
+    structured_schema: Option<serde_json::Value>,
 ) -> Response {
     // 调用 Kiro API（支持多凭据故障转移）
     let call_result = match provider
@@ -1713,6 +1793,9 @@ async fn handle_non_stream_request(
     if let Some(details) = stop_details {
         response_body["stop_details"] = details;
     }
+    if let Some(schema) = &structured_schema {
+        rewrite_message_json(&mut response_body, schema, model);
+    }
 
     // decode=读响应体 + 解析事件流的耗时（非流式路径）
     tracer.mark_stage("decode", stage_decode_start.elapsed());
@@ -1853,9 +1936,49 @@ fn override_thinking_from_model_name(payload: &mut MessagesRequest) {
     });
 
     if is_opus_4_6 {
+        // 只覆写思考强度，保留请求里可能带的结构化输出 format。
+        let format = payload.output_config.take().and_then(|config| config.format);
         payload.output_config = Some(OutputConfig {
             effort: "high".to_string(),
+            format,
         });
+    }
+}
+
+/// web_search 路径（纯 web_search 与混合工具循环）暂不支持结构化输出：请求按普通方式处理，
+/// 这里只记一条 warn，避免调用方拿到自由文本却无从排查。
+fn warn_structured_output_with_web_search(payload: &MessagesRequest) {
+    let wants_schema = payload
+        .output_config
+        .as_ref()
+        .and_then(|config| config.json_schema())
+        .is_some();
+    if wants_schema
+        && (websearch::has_web_search_tool(payload)
+            || websearch::has_web_search_among_tools(payload))
+    {
+        tracing::warn!(
+            model = %payload.model,
+            "structured output: output_config.format is not supported together with web_search; the reply is returned unchanged"
+        );
+    }
+}
+
+/// 请求体没带 metadata.user_id 时，用会话亲和请求头（x-session-affinity / x-session-id 等）补上。
+/// pi-ai 系客户端（例如 DeepSeek Harness）不发 metadata.user_id，只在请求头里带会话 id。
+/// 不补的话 conversationId 退回内容派生，按会话固定账号的粘性路由可能漂移。
+/// 客户端自己带了 user_id 时不覆盖。
+fn fill_session_metadata_from_headers(payload: &mut MessagesRequest, headers: &HeaderMap) {
+    let has_user_id = payload
+        .metadata
+        .as_ref()
+        .and_then(|m| m.user_id.as_deref())
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_user_id {
+        return;
+    }
+    if let Some(metadata) = crate::openai::handlers::resolve_session_metadata(None, headers) {
+        payload.metadata = Some(metadata);
     }
 }
 
@@ -1864,13 +1987,15 @@ fn override_thinking_from_model_name(payload: &mut MessagesRequest) {
 /// 计算消息的 token 数量
 pub async fn count_tokens(
     Extension(_key_ctx): Extension<KeyContext>,
-    JsonExtractor(payload): JsonExtractor<CountTokensRequest>,
+    JsonExtractor(mut payload): JsonExtractor<CountTokensRequest>,
 ) -> impl IntoResponse {
     tracing::info!(
         model = %payload.model,
         message_count = %payload.messages.len(),
         "Received POST /v1/messages/count_tokens request"
     );
+    // 结构化输出会在 system 末尾注入 schema 指令，估算时一并计入。
+    append_schema_instruction(payload.output_config.as_ref(), &mut payload.system);
 
     let total_tokens = token::count_all_tokens(
         &payload.model,
@@ -1892,8 +2017,10 @@ pub async fn count_tokens(
 pub async fn post_messages_cc(
     State(state): State<AppState>,
     Extension(key_ctx): Extension<KeyContext>,
+    headers: HeaderMap,
     JsonExtractor(mut payload): JsonExtractor<MessagesRequest>,
 ) -> Response {
+    fill_session_metadata_from_headers(&mut payload, &headers);
     tracing::info!(
         model = %payload.model,
         max_tokens = %payload.max_tokens,
@@ -1922,6 +2049,8 @@ pub async fn post_messages_cc(
 
     // 检测模型名是否包含 "thinking" 后缀，若包含则覆写 thinking 配置
     override_thinking_from_model_name(&mut payload);
+
+    warn_structured_output_with_web_search(&payload);
 
     // 检查是否为 WebSearch 请求
     if websearch::has_web_search_tool(&payload) {
@@ -1964,14 +2093,17 @@ pub async fn post_messages_cc(
             hook,
             payload_stream,
             key_ctx.group.clone(),
-            state.tool_compatibility_mode,
+            state.tool_compatibility_mode(),
         )
         .await;
     }
 
+    // output_config.format=json_schema：Kiro 无原生字段，注入 schema 指令，响应侧再提取改写。
+    let structured_schema = inject_system_instruction(&mut payload);
+
     // 转换请求
     let stage_convert_start = Instant::now();
-    let conversion_result = match convert_request_with_mode(&payload, state.tool_compatibility_mode)
+    let conversion_result = match convert_request_with_mode(&payload, state.tool_compatibility_mode())
     {
         Ok(result) => result,
         Err(e) => {
@@ -2097,6 +2229,7 @@ pub async fn post_messages_cc(
             hook,
             tracer,
             key_ctx.group.clone(),
+            structured_schema,
         )
         .await
     } else {
@@ -2113,6 +2246,7 @@ pub async fn post_messages_cc(
             hook,
             tracer,
             key_ctx.group.clone(),
+            structured_schema,
         )
         .await
     }
@@ -2134,6 +2268,91 @@ mod tests {
             model: "claude-sonnet-4.5".to_string(),
             started_at: Instant::now(),
         }
+    }
+
+    #[test]
+    fn count_tokens_includes_structured_output_instruction() {
+        let request = |output_config: serde_json::Value| -> CountTokensRequest {
+            serde_json::from_value(json!({
+                "model": "claude-sonnet-4-6",
+                "messages": [{"role": "user", "content": "Is the goal done?"}],
+                "output_config": output_config
+            }))
+            .unwrap()
+        };
+        let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]});
+        let mut with_format = request(json!({"format": {"type": "json_schema", "schema": schema}}));
+        assert!(append_schema_instruction(with_format.output_config.as_ref(), &mut with_format.system).is_some());
+        let system = with_format.system.as_ref().unwrap();
+        assert_eq!(system.len(), 1);
+        assert!(system[0].text.contains("\"ok\""));
+        // 不带 format：不注入
+        let mut plain = request(json!({"effort": "high"}));
+        assert!(append_schema_instruction(plain.output_config.as_ref(), &mut plain.system).is_none());
+        assert!(plain.system.is_none());
+        // output_config 不会被转发给外部 count_tokens API
+        assert!(serde_json::to_value(&with_format).unwrap().get("output_config").is_none());
+    }
+
+    #[test]
+    fn opus_4_6_thinking_override_keeps_output_format() {
+        let mut payload: MessagesRequest = serde_json::from_value(json!({
+            "model": "claude-opus-4-6-thinking",
+            "messages": [{"role": "user", "content": "hi"}],
+            "output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}}
+        }))
+        .unwrap();
+        override_thinking_from_model_name(&mut payload);
+        let config = payload.output_config.as_ref().unwrap();
+        assert_eq!(config.effort, "high");
+        assert!(config.json_schema().is_some());
+        assert!(inject_system_instruction(&mut payload).is_some());
+    }
+
+    #[test]
+    fn session_headers_fill_metadata_without_overriding_body() {
+        let make = || -> MessagesRequest {
+            serde_json::from_value(json!({
+                "model": "claude-sonnet-4-6",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-session-affinity",
+            "session-0b4445e1-f5be-49e1-87ce-62bbc28ad705".parse().unwrap(),
+        );
+        let mut req = make();
+        fill_session_metadata_from_headers(&mut req, &headers);
+        assert_eq!(
+            req.metadata.unwrap().user_id.as_deref(),
+            Some("session_0b4445e1-f5be-49e1-87ce-62bbc28ad705")
+        );
+
+        let mut x_id = HeaderMap::new();
+        x_id.insert(
+            "x-session-id",
+            "67e55044-10b1-426f-9247-bb680e5fe0c8".parse().unwrap(),
+        );
+        let mut req = make();
+        fill_session_metadata_from_headers(&mut req, &x_id);
+        assert_eq!(
+            req.metadata.unwrap().user_id.as_deref(),
+            Some("session_67e55044-10b1-426f-9247-bb680e5fe0c8")
+        );
+
+        let own = "user_x_account__session_123e4567-e89b-12d3-a456-426614174000";
+        let mut req = make();
+        req.metadata = Some(super::super::types::Metadata {
+            user_id: Some(own.to_string()),
+        });
+        fill_session_metadata_from_headers(&mut req, &headers);
+        assert_eq!(req.metadata.unwrap().user_id.as_deref(), Some(own));
+
+        let mut req = make();
+        fill_session_metadata_from_headers(&mut req, &HeaderMap::new());
+        assert!(req.metadata.is_none());
     }
 
     #[test]

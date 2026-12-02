@@ -29,7 +29,7 @@ use crate::kiro::model::token_refresh::{
 };
 use crate::kiro::model::usage_limits::UsageLimitsResponse;
 use crate::kiro::session_affinity::{RouteDecision, SessionAffinity, StickyOutcome};
-use crate::model::config::{Config, RetryMode, RetryPolicy};
+use crate::model::config::{Config, RetryMode, RetryPolicy, ToolCompatibilityMode};
 
 /// 检查 Token 是否在指定时间内过期
 pub(crate) fn is_token_expiring_within(
@@ -1157,6 +1157,8 @@ pub struct MultiTokenManager {
     suspended_ban_keywords: Vec<String>,
     /// 月度额度重置后自动恢复 QuotaExceeded 凭据（运行时可修改）
     quota_reset_recovery_enabled: AtomicBool,
+    /// 工具兼容模式（运行时可通过 Admin API 热切换）
+    tool_compatibility_mode: Mutex<ToolCompatibilityMode>,
     /// 普通 429 重试策略模式（运行时可修改）
     retry_mode: Mutex<RetryMode>,
     /// 普通 429 自定义策略（运行时可修改）
@@ -1496,6 +1498,7 @@ impl MultiTokenManager {
         let throttle_hit_window_secs = config.account_throttle_hit_window_secs;
         let suspended_ban_keywords = normalize_ban_keywords(&config.suspended_ban_keywords);
         let quota_reset_recovery_enabled = config.quota_reset_recovery_enabled;
+        let tool_compatibility_mode = config.tool_compatibility_mode;
         let retry_mode = config.retry_mode;
         let retry_policy = config.retry_policy.clone();
         let session_affinity = SessionAffinity::new(
@@ -1521,6 +1524,7 @@ impl MultiTokenManager {
             account_throttle_hit_window_secs: AtomicU64::new(throttle_hit_window_secs),
             suspended_ban_keywords,
             quota_reset_recovery_enabled: AtomicBool::new(quota_reset_recovery_enabled),
+            tool_compatibility_mode: Mutex::new(tool_compatibility_mode),
             retry_mode: Mutex::new(retry_mode),
             retry_policy: Mutex::new(retry_policy),
             last_stats_save_at: Mutex::new(None),
@@ -4789,6 +4793,45 @@ impl MultiTokenManager {
     }
 }
 
+impl MultiTokenManager {
+    /// 当前工具兼容模式（请求转换时实时读取，Admin API 切换后立即生效）
+    pub fn tool_compatibility_mode(&self) -> ToolCompatibilityMode {
+        *self.tool_compatibility_mode.lock()
+    }
+
+    /// 热切换工具兼容模式，并持久化到 config.json；持久化失败时内存值不变。
+    pub fn set_tool_compatibility_mode(&self, mode: ToolCompatibilityMode) -> anyhow::Result<()> {
+        let mut current = self.tool_compatibility_mode.lock();
+        if *current == mode {
+            return Ok(());
+        }
+        self.persist_tool_compatibility_mode(mode)?;
+        *current = mode;
+        tracing::info!("工具兼容模式已更新: {:?}", mode);
+        Ok(())
+    }
+
+    fn persist_tool_compatibility_mode(&self, mode: ToolCompatibilityMode) -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        let config_path = match self.config.config_path() {
+            Some(path) => path.to_path_buf(),
+            None => {
+                tracing::warn!("配置文件路径未知，工具兼容模式仅在当前进程生效");
+                return Ok(());
+            }
+        };
+
+        let mut config = Config::load(&config_path)
+            .with_context(|| format!("重新加载配置失败: {}", config_path.display()))?;
+        config.tool_compatibility_mode = mode;
+        config
+            .save()
+            .with_context(|| format!("持久化工具兼容模式失败: {}", config_path.display()))?;
+        Ok(())
+    }
+}
+
 impl Drop for MultiTokenManager {
     fn drop(&mut self) {
         if self.stats_dirty.load(Ordering::Relaxed) {
@@ -6363,6 +6406,39 @@ mod tests {
 
         manager.set_quota_reset_recovery_enabled(false).unwrap();
         assert!(!Config::load(&path).unwrap().quota_reset_recovery_enabled);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tool_compatibility_mode_hot_switch_persists_to_config_file() {
+        let path = std::env::temp_dir().join(format!(
+            "kiro_rs_tool_compat_{}_{}.json",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::write(&path, r#"{"port": 18092}"#).unwrap();
+        let config = Config::load(&path).unwrap();
+        let manager = MultiTokenManager::new(config, vec![], None, None, false).unwrap();
+
+        // 默认值保持 claude-code
+        assert_eq!(manager.tool_compatibility_mode(), ToolCompatibilityMode::ClaudeCode);
+        manager
+            .set_tool_compatibility_mode(ToolCompatibilityMode::Raw)
+            .unwrap();
+        assert_eq!(manager.tool_compatibility_mode(), ToolCompatibilityMode::Raw);
+
+        let reloaded = Config::load(&path).unwrap();
+        assert_eq!(reloaded.tool_compatibility_mode, ToolCompatibilityMode::Raw);
+        assert_eq!(reloaded.port, 18092);
+
+        manager
+            .set_tool_compatibility_mode(ToolCompatibilityMode::ClaudeCode)
+            .unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().tool_compatibility_mode,
+            ToolCompatibilityMode::ClaudeCode
+        );
 
         let _ = std::fs::remove_file(&path);
     }

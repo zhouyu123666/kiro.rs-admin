@@ -18,6 +18,8 @@ import {
   setAccountThrottleConfig,
   getQuotaResetRecoveryConfig,
   setQuotaResetRecoveryConfig,
+  getToolCompatibilityMode,
+  setToolCompatibilityMode,
   getRetryPolicy,
   setRetryPolicy,
   getLogGovernanceConfig,
@@ -234,6 +236,25 @@ export function useSetQuotaResetRecoveryConfig() {
     mutationFn: setQuotaResetRecoveryConfig,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['quotaResetRecoveryConfig'] })
+    },
+  })
+}
+
+// 获取工具兼容模式
+export function useToolCompatibilityMode() {
+  return useQuery({
+    queryKey: ['toolCompatibilityMode'],
+    queryFn: getToolCompatibilityMode,
+  })
+}
+
+// 热切换工具兼容模式
+export function useSetToolCompatibilityMode() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: setToolCompatibilityMode,
+    onSuccess: (data) => {
+      queryClient.setQueryData(['toolCompatibilityMode'], data)
     },
   })
 }

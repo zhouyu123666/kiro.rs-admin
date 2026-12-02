@@ -169,6 +169,7 @@ async fn call_remote_count_tokens(
         messages: messages.to_vec(),
         system: system.map(|s| s.to_vec()),
         tools: tools.map(|t| t.to_vec()),
+        output_config: None,
     };
 
     // 构建请求

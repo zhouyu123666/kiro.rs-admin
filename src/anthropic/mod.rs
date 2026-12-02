@@ -29,6 +29,8 @@ pub(crate) mod middleware;
 mod model_catalog;
 mod router;
 pub mod stream;
+mod structured_output;
+mod structured_rewrite;
 pub mod types;
 mod websearch;
 mod websearch_loop;
