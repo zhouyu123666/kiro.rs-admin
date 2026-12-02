@@ -1778,8 +1778,26 @@ pub fn restore_tool_use_for_client(
         .get(kiro_name)
         .cloned()
         .unwrap_or_else(|| kiro_name.to_string());
-    let client_input = map_tool_input_from_kiro(kiro_name, input);
+    let client_input = if tool_input_needs_rewrite(kiro_name, tool_name_map) {
+        map_tool_input_from_kiro(kiro_name, input)
+    } else {
+        input
+    };
     (client_name, client_input)
+}
+
+/// 该 Kiro 工具的入参是否需要反向改写后才能交给客户端。
+///
+/// 只有 claude-code 兼容模式把客户端内置工具（Write / Edit / Bash ...）映射成 Kiro
+/// 内置名时才需要；raw 模式下客户端自己声明的同名工具（例如真叫 `read_file`）、
+/// 长名缩短都只还原名字，不改参数。流式路径据此决定能否逐片转发参数。
+pub(super) fn tool_input_needs_rewrite(
+    kiro_name: &str,
+    tool_name_map: &HashMap<String, String>,
+) -> bool {
+    tool_name_map
+        .get(kiro_name)
+        .is_some_and(|client_name| claude_code_tool_name_to_kiro(client_name) == Some(kiro_name))
 }
 
 fn optional_schema(schema: serde_json::Value) -> serde_json::Value {

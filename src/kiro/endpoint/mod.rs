@@ -63,7 +63,7 @@ pub trait KiroEndpoint: Send + Sync {
 
     /// 装饰 API 请求的端点特有 header
     ///
-    /// Provider 已经设置好 URL、content-type、Connection 和 body；
+    /// Provider 已经设置好 URL、content-type 和 body；
     /// 实现负责追加 Authorization、host、user-agent 等端点相关头。
     fn decorate_api(&self, req: RequestBuilder, ctx: &RequestContext<'_>) -> RequestBuilder;
 
@@ -88,12 +88,20 @@ pub trait KiroEndpoint: Send + Sync {
         default_is_bearer_token_invalid(body)
     }
 
-    /// 判断响应体是否表示"账号级临时风控"（429 + suspicious activity）
+    /// 判断 429 响应体是否表示"账号级限流"
     ///
-    /// 与普通 429（high traffic）区分：账号级风控只针对当前凭据生效，
-    /// 故障转移到其它凭据后可立即恢复；普通 429 是上游全局过载，切换无意义。
+    /// 与容量类 429（`INSUFFICIENT_MODEL_CAPACITY` / high traffic）区分：账号级限流只针对
+    /// 当前凭据生效，故障转移到其它凭据后可立即恢复；容量类 429 是上游模型容量不足，
+    /// 切换凭据无意义，应原号退避重试。
     fn is_account_throttled(&self, body: &str) -> bool {
         default_is_account_throttled(body)
+    }
+
+    /// 判断响应体是否表示"账号被封禁/停用"（403/429 + suspended）
+    ///
+    /// 封禁是不可自动恢复的终态：凭据应以 `Suspended` 原因禁用，且不参与自愈。
+    fn is_account_suspended(&self, body: &str) -> bool {
+        default_is_account_suspended(body)
     }
 
     /// 判断响应体是否表示"客户端请求格式错误"（messages 数组本身违反协议）
@@ -167,16 +175,101 @@ pub fn default_is_bearer_token_invalid(body: &str) -> bool {
     body.contains("The bearer token included in the request is invalid")
 }
 
-/// 默认的账号级风控判断逻辑
+/// 账号级 429 的结构化 reason 取值。
+const ACCOUNT_RATE_LIMIT_REASONS: &[&str] = &[
+    "USER_REQUEST_RATE_EXCEEDED",
+    "CREDIT_CONSUMPTION_RATE_EXCEEDED",
+    "SERVICE_REQUEST_RATE_EXCEEDED",
+];
+
+fn json_reason(value: &serde_json::Value) -> Option<&str> {
+    value
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .or_else(|| value.pointer("/error/reason").and_then(|v| v.as_str()))
+}
+
+/// 默认的账号级 429 限流判断逻辑
 ///
-/// 上游 Kiro/Q-Developer 风控会返回 429 + 类似：
-/// `Due to suspicious activity, we are imposing temporary limits on how
-/// frequently your account (d-...) can send a request to Kiro while we investigate.`
+/// 优先按上游 JSON 的 `reason` 分类（`USER_REQUEST_RATE_EXCEEDED` 等）；
+/// 无 reason 的旧响应再按高特异文案兼容：
+/// - `Due to suspicious activity, we are imposing temporary limits ...`
+/// - `5-minute credit limit exceeded`
+/// - `Too many requests, please wait before trying again.`（整句精确匹配）
 ///
-/// 与普通 429（high traffic / rate limit exceeded）的关键差异是
-/// 提到 "suspicious activity" 与具体账号 ID。
+/// `INSUFFICIENT_MODEL_CAPACITY` 等容量类 429 不会命中。
 pub fn default_is_account_throttled(body: &str) -> bool {
-    body.contains("suspicious activity") && body.contains("temporary limits")
+    let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+    if parsed
+        .as_ref()
+        .and_then(json_reason)
+        .is_some_and(|reason| ACCOUNT_RATE_LIMIT_REASONS.contains(&reason))
+    {
+        return true;
+    }
+
+    let message = parsed
+        .as_ref()
+        .and_then(|value| value.get("message"))
+        .and_then(|value| value.as_str())
+        .unwrap_or(body)
+        .trim();
+    let lower = message.to_ascii_lowercase();
+
+    (lower.contains("suspicious activity") && lower.contains("temporary limits"))
+        || lower.contains("5-minute credit limit exceeded")
+        || lower.trim_end_matches('.') == "too many requests, please wait before trying again"
+}
+
+/// 默认的"账号被封禁/停用"判断逻辑
+///
+/// 上游对被封账号返回 403 或 429，文案有两种：
+/// - 旧：`Your User ID (...) temporarily is suspended. We've locked your account as a security precaution...`
+/// - 新：`{"message":"Your User ID is temporarily suspended. We detected unusual user activity and locked it ...","reason":"TEMPORARILY_SUSPENDED"}`
+///
+/// 任一命中即判定：
+/// 1. JSON `reason`（顶层或 `error.reason`）为 `TEMPORARILY_SUSPENDED`；非 JSON 文本含该枚举串
+/// 2. 同时出现 "suspended" 与 "locked your account" 或 "locked it"
+pub fn default_is_account_suspended(body: &str) -> bool {
+    if body.contains("TEMPORARILY_SUSPENDED") {
+        match serde_json::from_str::<serde_json::Value>(body) {
+            Ok(value) => {
+                if json_reason(&value) == Some("TEMPORARILY_SUSPENDED") {
+                    return true;
+                }
+            }
+            Err(_) => return true,
+        }
+    }
+
+    let lower = body.to_ascii_lowercase();
+    lower.contains("suspended")
+        && (lower.contains("locked your account") || lower.contains("locked it"))
+}
+
+/// 429 响应体是否为明确的容量类限流（模型容量不足，而非账号被限）。
+///
+/// 这类 429 换凭据无意义，应在原凭据上退避重试。
+pub fn is_model_capacity_limited(body: &str) -> bool {
+    const CAPACITY_REASONS: &[&str] = &["INSUFFICIENT_MODEL_CAPACITY", "MODEL_TEMPORARILY_UNAVAILABLE"];
+    CAPACITY_REASONS.iter().any(|reason| body.contains(reason))
+        && serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .as_ref()
+            .and_then(json_reason)
+            .is_some_and(|reason| CAPACITY_REASONS.contains(&reason))
+}
+
+/// 5xx 响应体是否表示上游模型暂时不可用（`reason = MODEL_TEMPORARILY_UNAVAILABLE`）。
+///
+/// 这类过载通常落在个别节点，重试和换号都会放大等待，应直接返回 503 让客户端稍后重试。
+pub fn is_model_temporarily_unavailable(body: &str) -> bool {
+    body.contains("MODEL_TEMPORARILY_UNAVAILABLE")
+        && serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .as_ref()
+            .and_then(json_reason)
+            == Some("MODEL_TEMPORARILY_UNAVAILABLE")
 }
 
 /// 默认的上游网关超时判断逻辑。
@@ -294,6 +387,75 @@ mod tests {
         assert!(!default_is_account_throttled(
             "suspicious activity detected"
         ));
+    }
+
+    #[test]
+    fn account_throttle_recognizes_reason_and_known_messages() {
+        for reason in ACCOUNT_RATE_LIMIT_REASONS {
+            let body = format!(r#"{{"message":"slow down","reason":"{reason}"}}"#);
+            assert!(default_is_account_throttled(&body), "{reason}");
+        }
+        assert!(default_is_account_throttled(
+            r#"{"message":"5-minute credit limit exceeded for this account"}"#
+        ));
+        assert!(default_is_account_throttled(
+            r#"{"message":"Too many requests, please wait before trying again."}"#
+        ));
+        assert!(default_is_account_throttled(
+            "Too many requests, please wait before trying again"
+        ));
+    }
+
+    #[test]
+    fn capacity_429_is_not_account_throttle() {
+        assert!(!default_is_account_throttled(
+            r#"{"message":"I am experiencing high traffic, please try again shortly.","reason":"INSUFFICIENT_MODEL_CAPACITY"}"#
+        ));
+        assert!(!default_is_account_throttled(
+            r#"{"message":"Too many requests, please wait before trying again. Capacity is limited."}"#
+        ));
+    }
+
+    #[test]
+    fn suspended_detection_covers_reason_and_both_messages() {
+        assert!(default_is_account_suspended(
+            r#"{"message":"Your User ID is temporarily suspended.","reason":"TEMPORARILY_SUSPENDED"}"#
+        ));
+        assert!(default_is_account_suspended(
+            r#"{"error":{"reason":"TEMPORARILY_SUSPENDED"}}"#
+        ));
+        assert!(default_is_account_suspended(
+            "Your User ID (x) temporarily is suspended. We've locked your account as a security precaution."
+        ));
+        assert!(default_is_account_suspended(
+            "Your User ID is temporarily suspended. We detected unusual user activity and locked it as a security precaution."
+        ));
+        assert!(!default_is_account_suspended(
+            r#"{"message":"mentions TEMPORARILY_SUSPENDED in text","reason":"OTHER"}"#
+        ));
+        assert!(!default_is_account_suspended("service suspended for maintenance"));
+    }
+
+    #[test]
+    fn capacity_429_is_recognized_by_reason() {
+        assert!(is_model_capacity_limited(
+            r#"{"message":"I am experiencing high traffic","reason":"INSUFFICIENT_MODEL_CAPACITY"}"#
+        ));
+        assert!(!is_model_capacity_limited(
+            r#"{"message":"slow down","reason":"USER_REQUEST_RATE_EXCEEDED"}"#
+        ));
+        assert!(!is_model_capacity_limited(r#"{"message":"Too many requests"}"#));
+    }
+
+    #[test]
+    fn model_temporarily_unavailable_requires_reason_field() {
+        assert!(is_model_temporarily_unavailable(
+            r#"{"message":"busy","reason":"MODEL_TEMPORARILY_UNAVAILABLE"}"#
+        ));
+        assert!(!is_model_temporarily_unavailable(
+            r#"{"message":"MODEL_TEMPORARILY_UNAVAILABLE","reason":"OTHER"}"#
+        ));
+        assert!(!is_model_temporarily_unavailable("MODEL_TEMPORARILY_UNAVAILABLE"));
     }
 
     #[test]

@@ -116,16 +116,58 @@ pub fn build_client_no_redirect(
     build_client_with_redirect_policy(proxy, timeout_secs, tls_backend, Some(Policy::none()))
 }
 
+/// 构建上游 API 专用的 HTTP Client，连接 / 读 / 总超时分开设置。
+///
+/// * `connect_secs` - 建立连接的截止时间，至少 1 秒
+/// * `read_secs` - 等待响应头或下一次 body 读取的最长静默时间，至少 1 秒
+/// * `total_secs` - 整个请求（含 body）的截止时间；0 表示不设，
+///   仍在输出的流不会被切断，卡死的上游由 `read_secs` 负责切断
+pub fn build_client_with_timeouts(
+    proxy: Option<&ProxyConfig>,
+    total_secs: u64,
+    tls_backend: TlsBackend,
+    connect_secs: u64,
+    read_secs: u64,
+) -> anyhow::Result<Client> {
+    let mut builder = client_builder(proxy, tls_backend)?
+        .connect_timeout(Duration::from_secs(connect_secs.max(1)))
+        .read_timeout(Duration::from_secs(read_secs.max(1)));
+    if total_secs > 0 {
+        builder = builder.timeout(Duration::from_secs(total_secs));
+    }
+    Ok(builder.build()?)
+}
+
 fn build_client_with_redirect_policy(
     proxy: Option<&ProxyConfig>,
     timeout_secs: u64,
     tls_backend: TlsBackend,
     redirect_policy: Option<Policy>,
 ) -> anyhow::Result<Client> {
-    let mut builder = Client::builder().timeout(Duration::from_secs(timeout_secs));
+    let mut builder =
+        client_builder(proxy, tls_backend)?.timeout(Duration::from_secs(timeout_secs));
     if let Some(policy) = redirect_policy {
         builder = builder.redirect(policy);
     }
+    Ok(builder.build()?)
+}
+
+/// 所有 Client 共用的基础配置：保活、连接池、TLS 后端和代理。
+fn client_builder(
+    proxy: Option<&ProxyConfig>,
+    tls_backend: TlsBackend,
+) -> anyhow::Result<reqwest::ClientBuilder> {
+    // 让 HTTP/2 + TCP 连接在 AWS prompt cache 的 5 分钟窗口内保持可复用，
+    // 后续轮次不必重复 SOCKS5 / TLS 握手。
+    let mut builder = Client::builder()
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .pool_idle_timeout(Some(Duration::from_secs(300)))
+        .pool_max_idle_per_host(8)
+        .http2_keep_alive_interval(Some(Duration::from_secs(20)))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
+        .http2_adaptive_window(true);
 
     match tls_backend {
         TlsBackend::Rustls => {
@@ -145,7 +187,7 @@ fn build_client_with_redirect_policy(
 
     if let Some(proxy_config) = proxy {
         let Some(proxy_url) = proxy_config.first_proxy_url() else {
-            return Ok(builder.build()?);
+            return Ok(builder);
         };
         let mut proxy = Proxy::all(&proxy_url)?;
 
@@ -158,12 +200,109 @@ fn build_client_with_redirect_policy(
         tracing::debug!("HTTP Client 使用代理: {}", proxy_url);
     }
 
-    Ok(builder.build()?)
+    Ok(builder)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// 发一个分块响应：先一块，停 `gap`，再发最后一块。静默时间不超过 `gap`。
+    async fn serve_one_slow_stream(gap: Duration) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut discard = [0u8; 1024];
+            let _ = socket.read(&mut discard).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                      Transfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n",
+                )
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+            tokio::time::sleep(gap).await;
+            socket.write_all(b"2\r\nho\r\n0\r\n\r\n").await.unwrap();
+            socket.flush().await.unwrap();
+        });
+        addr
+    }
+
+    /// 发响应头和一块数据后保持连接但不再写入，模拟上游卡死。
+    async fn serve_one_stalled_stream() -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut discard = [0u8; 1024];
+            let _ = socket.read(&mut discard).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                      Transfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n",
+                )
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        addr
+    }
+
+    /// 总超时为 0 时，持续有数据的流不会被切断。
+    #[tokio::test]
+    async fn active_stream_outlives_disabled_total_timeout() {
+        let addr = serve_one_slow_stream(Duration::from_secs(2)).await;
+        let client = build_client_with_timeouts(None, 0, TlsBackend::Rustls, 15, 120).unwrap();
+
+        let body = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .expect("active stream must not be cut short");
+        assert_eq!(body, "hiho");
+    }
+
+    /// 关闭总超时不等于关闭卡死检测：读超时仍会切断静默的上游。
+    #[tokio::test]
+    async fn stalled_stream_is_cut_by_read_timeout_without_total_timeout() {
+        let addr = serve_one_stalled_stream().await;
+        let client = build_client_with_timeouts(None, 0, TlsBackend::Rustls, 15, 1).unwrap();
+
+        let err = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .expect_err("a silent upstream must still be cut by the idle deadline");
+        assert!(err.is_timeout(), "expected a timeout, got: {err}");
+    }
+
+    /// 显式设置的总超时仍然生效。
+    #[tokio::test]
+    async fn total_timeout_still_applies_when_set() {
+        let addr = serve_one_slow_stream(Duration::from_secs(2)).await;
+        let client = build_client_with_timeouts(None, 1, TlsBackend::Rustls, 15, 120).unwrap();
+
+        let err = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .expect_err("overall deadline must still cut the stream");
+        assert!(err.is_timeout(), "expected a timeout, got: {err}");
+    }
 
     #[test]
     fn test_proxy_config_new() {

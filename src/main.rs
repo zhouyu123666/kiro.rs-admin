@@ -199,6 +199,14 @@ async fn main() {
         std::process::exit(1);
     });
     let token_manager = Arc::new(token_manager);
+    // 后台路由维护：预热 / 周期刷新逐凭据模型缓存（模型感知路由），清理过期会话绑定
+    token_manager.start_routing_maintenance();
+    tracing::info!(
+        "会话粘性路由: {}（TTL {}s），模型缓存 TTL {}s",
+        if config.session_affinity_enabled { "开启" } else { "关闭" },
+        token_manager.session_affinity().ttl_secs(),
+        config.model_cache_ttl_secs
+    );
     let proxy_pool_path = token_manager.cache_dir().map(|d| d.join("proxy_pool.json"));
     let proxy_pool = Arc::new(admin::proxy_pool::ProxyPoolManager::new(
         proxy_pool_path,

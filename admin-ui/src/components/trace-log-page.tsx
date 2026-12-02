@@ -61,6 +61,8 @@ function outcomeStyle(outcome: string): {
       return { label: '账号风控', variant: 'warning' }
     case 'auth_failed':
       return { label: '鉴权失败', variant: 'destructive' }
+    case 'account_suspended':
+      return { label: '账号封禁', variant: 'destructive' }
     case 'transient':
       return { label: '瞬态错误', variant: 'outline' }
     case 'network_error':
@@ -142,6 +144,7 @@ const ERROR_TYPE_OPTIONS = [
   { value: 'quota_exhausted', label: '额度耗尽' },
   { value: 'account_throttled', label: '账号风控' },
   { value: 'auth_failed', label: '鉴权失败' },
+  { value: 'account_suspended', label: '账号封禁' },
   { value: 'transient', label: '瞬态错误' },
   { value: 'network_error', label: '网络错误' },
   { value: 'bad_request', label: '请求错误' },
@@ -159,6 +162,7 @@ function outcomeTextColor(outcome: string): string {
     case 'stream_interrupted':
       return 'text-amber-600 dark:text-amber-400'
     case 'auth_failed':
+    case 'account_suspended':
     case 'network_error':
     case 'bad_request':
       return 'text-destructive'

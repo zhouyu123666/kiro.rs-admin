@@ -15,9 +15,14 @@ use tokio::time::sleep;
 use crate::admin::proxy_pool::{ProxyInFlightGuard, ProxyPoolManager};
 use crate::admin::trace_db::{TraceAttempt, TraceSink, TraceStage, outcome, truncate_snippet};
 use crate::anthropic::converter::normalize_model_id;
-use crate::http_client::{ProxyConfig, build_client};
-use crate::kiro::endpoint::{KiroEndpoint, RequestContext};
-use crate::kiro::error::UpstreamRateLimitError;
+use crate::http_client::{ProxyConfig, build_client_with_timeouts};
+use crate::kiro::endpoint::{
+    KiroEndpoint, RequestContext, is_model_capacity_limited, is_model_temporarily_unavailable,
+};
+use crate::kiro::error::{
+    UpstreamModelUnavailableError, UpstreamRateLimitError, UpstreamTimeoutError,
+    is_response_timeout,
+};
 use crate::kiro::machine_id;
 use crate::kiro::model::credentials::KiroCredentials;
 use crate::kiro::model::events::Event;
@@ -26,9 +31,15 @@ use crate::kiro::model::requests::conversation::{
 };
 use crate::kiro::model::requests::kiro::KiroRequest;
 use crate::kiro::parser::decoder::EventStreamDecoder;
+use crate::kiro::session_affinity::StickyOutcome;
 use crate::kiro::token_manager::MultiTokenManager;
 use crate::model::config::{RetryMode, RetryPolicy, TlsBackend};
 use parking_lot::Mutex;
+
+/// 错误是否为上游响应超时（见 [`UpstreamTimeoutError`]）。
+fn is_upstream_timeout(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<UpstreamTimeoutError>().is_some()
+}
 
 /// 每个凭据的最大重试次数
 const MAX_RETRIES_PER_CREDENTIAL: usize = 3;
@@ -232,10 +243,17 @@ impl KiroProvider {
             "默认端点 {} 未在 endpoints 注册表中",
             default_endpoint
         );
-        let tls_backend = token_manager.config().tls_backend;
+        let config = token_manager.config();
+        let tls_backend = config.tls_backend;
         // 预热：构建全局代理对应的 Client（作为受保护的常驻条目）
-        let initial_client =
-            build_client(proxy.as_ref(), 720, tls_backend).expect("创建 HTTP 客户端失败");
+        let initial_client = build_client_with_timeouts(
+            proxy.as_ref(),
+            config.upstream_total_timeout_secs,
+            tls_backend,
+            config.upstream_connect_timeout_secs,
+            config.upstream_read_timeout_secs,
+        )
+        .expect("创建 HTTP 客户端失败");
         let client_cache = ClientCache::new(proxy.clone(), initial_client, CLIENT_CACHE_CAP);
 
         Self {
@@ -254,7 +272,14 @@ impl KiroProvider {
         if let Some(client) = cache.get(&proxy) {
             return Ok(client);
         }
-        let client = build_client(proxy.as_ref(), 720, self.tls_backend)?;
+        let config = self.token_manager.config();
+        let client = build_client_with_timeouts(
+            proxy.as_ref(),
+            config.upstream_total_timeout_secs,
+            self.tls_backend,
+            config.upstream_connect_timeout_secs,
+            config.upstream_read_timeout_secs,
+        )?;
         cache.insert(proxy, client.clone());
         Ok(client)
     }
@@ -374,8 +399,7 @@ impl KiroProvider {
             .client_for_proxy(proxy.clone())?
             .post(&url)
             .body(body)
-            .header("content-type", endpoint.content_type())
-            .header("Connection", "close");
+            .header("content-type", endpoint.content_type());
         let request = endpoint.decorate_api(base, &rctx);
 
         // 打印实际发送的请求头（RUST_LOG=debug 时输出，便于排查问题）
@@ -387,7 +411,11 @@ impl KiroProvider {
                 tracing::debug!("  header {}: {}", k, v.to_str().unwrap_or("<binary>"));
             }
         }
-        Ok(self.client_for_proxy(proxy)?.execute(request).await?)
+        match self.client_for_proxy(proxy)?.execute(request).await {
+            Ok(response) => Ok(response),
+            Err(e) if is_response_timeout(&e) => Err(UpstreamTimeoutError { source: e }.into()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     async fn execute_api_request_with_proxy_failover(
@@ -455,6 +483,10 @@ impl KiroProvider {
                         proxy.as_ref().map(|p| p.url.as_str()).unwrap_or("direct"),
                         err
                     );
+                    // 已连上但等不到响应：换代理候选只会再等一轮读超时，直接结束。
+                    if is_upstream_timeout(&err) {
+                        return Err(err);
+                    }
                     last_error = Some(err);
                 }
             }
@@ -497,8 +529,7 @@ impl KiroProvider {
                 .client_for_proxy(proxy.clone())?
                 .post(&url)
                 .body(body.clone())
-                .header("content-type", endpoint.content_type())
-                .header("Connection", "close");
+                .header("content-type", endpoint.content_type());
             let request = endpoint.decorate_mcp(base, &rctx);
             match request.send().await {
                 Ok(response) => {
@@ -532,6 +563,9 @@ impl KiroProvider {
                         proxy.as_ref().map(|p| p.url.as_str()).unwrap_or("direct"),
                         err
                     );
+                    if is_response_timeout(&err) {
+                        return Err(UpstreamTimeoutError { source: err }.into());
+                    }
                     last_error = Some(err.into());
                 }
             }
@@ -541,6 +575,13 @@ impl KiroProvider {
     }
 
     /// 根据凭据选择 endpoint 实现
+
+    /// 响应体是否表示账号被上游封禁（受 `suspendedDetectionEnabled` 控制）。
+    fn is_suspended_response(&self, endpoint: &dyn KiroEndpoint, body: &str) -> bool {
+        self.token_manager.suspended_detection_enabled()
+            && (endpoint.is_account_suspended(body)
+                || self.token_manager.matches_suspended_ban_keywords(body))
+    }
 
     fn endpoint_for(&self, credentials: &KiroCredentials) -> anyhow::Result<Arc<dyn KiroEndpoint>> {
         let name = credentials
@@ -829,6 +870,9 @@ impl KiroProvider {
                         max_retries,
                         e
                     );
+                    if is_upstream_timeout(&e) {
+                        return Err(e);
+                    }
                     last_error = Some(e);
                     if attempt + 1 < max_retries {
                         sleep(Self::retry_delay(attempt)).await;
@@ -841,6 +885,9 @@ impl KiroProvider {
             let retry_after = Self::retry_after_delay(response.headers(), &retry_policy);
             let rate_limit_error = (status.as_u16() == 429)
                 .then(|| UpstreamRateLimitError::from_headers(response.headers()));
+            let model_unavailable_error = status
+                .is_server_error()
+                .then(|| UpstreamModelUnavailableError::from_headers(response.headers()));
 
             // 成功响应
             if status.is_success() {
@@ -866,6 +913,16 @@ impl KiroProvider {
                 anyhow::bail!("MCP 请求失败: {} {}", status, body);
             }
 
+            // 账号封禁：优先于 401/403/429
+            if self.is_suspended_response(endpoint.as_ref(), &body) {
+                tracing::error!("MCP 请求失败（账号被封禁，禁用凭据 #{} 并切换）: {} {}", ctx.id, status, body);
+                if !self.token_manager.report_suspended(ctx.id, None, group) {
+                    anyhow::bail!("MCP 请求失败（所有凭据已用尽）: {} {}", status, body);
+                }
+                last_error = Some(anyhow::anyhow!("MCP 请求失败（账号封禁）: {} {}", status, body));
+                continue;
+            }
+
             // 401/403 凭据问题
             if matches!(status.as_u16(), 401 | 403) {
                 // token 被上游失效：先尝试 force-refresh，每凭据仅一次机会
@@ -889,6 +946,68 @@ impl KiroProvider {
                 continue;
             }
 
+            // 模型暂时不可用：返回 503，不重试
+            if is_model_temporarily_unavailable(&body)
+                && let Some(error) = model_unavailable_error
+            {
+                tracing::warn!("MCP 请求失败（上游模型暂时不可用，返回 503）: {} {}", status, body);
+                return Err(error.into());
+            }
+
+            // 账号级限流：达到命中阈值后冷却当前凭据并切换
+            if status.as_u16() == 429
+                && self.token_manager.get_account_throttle_failover()
+                && endpoint.is_account_throttled(&body)
+            {
+                let (hits, should_cool) = self.token_manager.record_account_throttle_hit(ctx.id);
+                if !should_cool {
+                    let delay_ms = self.token_manager.get_account_throttle_retry_delay_ms();
+                    tracing::warn!(
+                        "MCP 请求失败（账号级限流，凭据 #{} 第 {} 次命中，未达冷却阈值，退避 {}ms 后重试）",
+                        ctx.id,
+                        hits,
+                        delay_ms
+                    );
+                    let rate_limit =
+                        rate_limit_error.unwrap_or_else(|| UpstreamRateLimitError::new(None));
+                    if !rate_limit.should_retry_locally() {
+                        return Err(rate_limit.into());
+                    }
+                    last_error = Some(rate_limit.into());
+                    if delay_ms > 0 && attempt + 1 < max_retries {
+                        sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    continue;
+                }
+                let cooldown_secs = self.token_manager.get_account_throttle_cooldown_secs().max(1);
+                tracing::warn!(
+                    "MCP 请求失败（账号级限流，凭据 #{} 冷却 {}s 并切换）: {}",
+                    ctx.id,
+                    cooldown_secs,
+                    body
+                );
+                let remaining = self.token_manager.report_account_throttled_for_request(
+                    ctx.id,
+                    Duration::from_secs(cooldown_secs),
+                    None,
+                    group,
+                );
+                let (rate_limit, must_wait_for_upstream) =
+                    account_rate_limit_with_fallback(rate_limit_error, cooldown_secs);
+                if must_wait_for_upstream || remaining == 0 {
+                    return Err(rate_limit.into());
+                }
+                last_error = Some(rate_limit.into());
+                continue;
+            }
+
+            // 非账号级 429 的网关内重试已关闭：直接交给客户端
+            if status.as_u16() == 429 && !self.token_manager.model_api_429_retry_enabled() {
+                return Err(rate_limit_error
+                    .unwrap_or_else(|| UpstreamRateLimitError::new(None))
+                    .into());
+            }
+
             // 瞬态错误
             if matches!(status.as_u16(), 408 | 429) || status.is_server_error() {
                 if status.as_u16() == 429 {
@@ -898,8 +1017,10 @@ impl KiroProvider {
                     {
                         return Err(rate_limit.clone().into());
                     }
-                    let switch_on_ordinary_429 =
-                        retry_mode == RetryMode::Failover || retry_policy.credential_switch_on_429;
+                    // 容量类 429 换号无意义，原号退避重试。
+                    let switch_on_ordinary_429 = (retry_mode == RetryMode::Failover
+                        || retry_policy.credential_switch_on_429)
+                        && !is_model_capacity_limited(&body);
                     if switch_on_ordinary_429 {
                         request_throttled_ids.insert(ctx.id);
                         if self.token_manager.has_available_excluding(
@@ -1013,8 +1134,9 @@ impl KiroProvider {
         let mut effective_body: Cow<'_, str> = Cow::Borrowed(request_body);
         let mut stripped_reasoning = false;
 
-        // 尝试从请求体中提取模型信息
+        // 尝试从请求体中提取模型信息与会话标识（会话粘性路由）
         let model = Self::extract_model_from_request(request_body);
+        let session = Self::extract_session_from_request(request_body);
 
         for attempt in 0..max_retries {
             let attempt_start = Instant::now();
@@ -1022,10 +1144,29 @@ impl KiroProvider {
             let stage_acquire_start = Instant::now();
             let mut ctx = match self
                 .token_manager
-                .acquire_context_excluding(model.as_deref(), group, &request_throttled_ids)
+                .acquire_context_routed(
+                    model.as_deref(),
+                    group,
+                    &request_throttled_ids,
+                    session.as_deref(),
+                )
                 .await
             {
-                Ok(c) => c,
+                Ok((c, route)) => {
+                    // 命中率只统计每个请求的首次选号，重试换号不重复计入
+                    if attempt == 0 {
+                        self.token_manager.record_route(&route);
+                    }
+                    if route.sticky_outcome != StickyOutcome::Off {
+                        tracing::debug!(
+                            sticky = route.sticky_outcome.as_str(),
+                            previous_credential_id = ?route.previous_credential_id,
+                            credential_id = c.id,
+                            "会话粘性选号"
+                        );
+                    }
+                    c
+                }
                 Err(e) => {
                     Self::emit_attempt(
                         sink,
@@ -1114,6 +1255,10 @@ impl KiroProvider {
                         Some(&e.to_string()),
                         attempt_start,
                     );
+                    // 上游在读超时内没有响应：重试只会让客户端再等一轮，直接返回 504。
+                    if is_upstream_timeout(&e) {
+                        return Err(e);
+                    }
                     // 网络错误通常是上游/链路瞬态问题，不应导致"禁用凭据"或"切换凭据"
                     // （否则一段时间网络抖动会把所有凭据都误禁用，需要重启才能恢复）
                     last_error = Some(e);
@@ -1132,6 +1277,9 @@ impl KiroProvider {
             let retry_after = Self::retry_after_delay(response.headers(), &retry_policy);
             let rate_limit_error = (status.as_u16() == 429)
                 .then(|| UpstreamRateLimitError::from_headers(response.headers()));
+            let model_unavailable_error = status
+                .is_server_error()
+                .then(|| UpstreamModelUnavailableError::from_headers(response.headers()));
 
             // 成功响应
             if status.is_success() {
@@ -1158,6 +1306,9 @@ impl KiroProvider {
                     attempt_start,
                 );
                 self.token_manager.report_success(ctx.id);
+                if let Some(session) = session.as_deref() {
+                    self.token_manager.bind_session(session, ctx.id);
+                }
                 return Ok(KiroCallResult {
                     response,
                     credential_id: ctx.id,
@@ -1165,7 +1316,24 @@ impl KiroProvider {
             }
 
             // 失败响应：读取 body 用于日志/错误信息
-            let body = response.text().await.unwrap_or_default();
+            let body = match response.text().await {
+                Ok(body) => body,
+                Err(e) if is_response_timeout(&e) => {
+                    Self::emit_attempt(
+                        sink,
+                        attempt,
+                        ctx.id,
+                        endpoint_name,
+                        Some(status.as_u16()),
+                        outcome::NETWORK_ERROR,
+                        Some(&e.to_string()),
+                        attempt_start,
+                    );
+                    return Err(UpstreamTimeoutError { source: e }.into());
+                }
+                // 其它读取失败沿用原行为：按空 body 继续走状态码分类。
+                Err(_) => String::new(),
+            };
 
             // 402 Payment Required 且额度用尽：禁用凭据并故障转移
             if status.as_u16() == 402 && endpoint.is_monthly_request_limit(&body) {
@@ -1248,6 +1416,41 @@ impl KiroProvider {
                     attempt_start,
                 );
                 anyhow::bail!("{} API 请求失败: {} {}", api_type, status, body);
+            }
+
+            // 账号封禁（suspended）：不限状态码，优先于 401/403/429 分支。
+            // 以 Suspended 原因禁用并持久化，不参与自愈，切换其它凭据。
+            if self.is_suspended_response(endpoint.as_ref(), &body) {
+                tracing::error!(
+                    "API 请求失败（账号被封禁，禁用凭据 #{} 并切换，尝试 {}/{}）: {} {}",
+                    ctx.id,
+                    attempt + 1,
+                    max_retries,
+                    status,
+                    body
+                );
+                Self::emit_attempt(
+                    sink, attempt, ctx.id, endpoint_name, Some(status.as_u16()),
+                    outcome::ACCOUNT_SUSPENDED, Some(&body), attempt_start,
+                );
+                if !self
+                    .token_manager
+                    .report_suspended(ctx.id, model.as_deref(), group)
+                {
+                    anyhow::bail!(
+                        "{} API 请求失败（所有凭据已用尽）: {} {}",
+                        api_type,
+                        status,
+                        body
+                    );
+                }
+                last_error = Some(anyhow::anyhow!(
+                    "{} API 请求失败（账号封禁）: {} {}",
+                    api_type,
+                    status,
+                    body
+                ));
+                continue;
             }
 
             // 401/403 - 更可能是凭据/权限问题：计入失败并允许故障转移
@@ -1346,13 +1549,18 @@ impl KiroProvider {
             // - 链中某桶成功 → 直接返回（trace 记为该桶 success，可见完整降级链路）。
             // - 整条链都失败 → 落回下方按原始（主端点）响应体分类：账号级风控走冷却换号，
             //   普通瞬态走退避重试；下一轮迭代再以主端点起手，形成桶间来回。
+            // 429 分类：账号级限流（换号）/ 容量类（原号重试）/ 其它普通 429（按 retryMode）。
+            let is_429 = status.as_u16() == 429;
+            let account_rate_limited = is_429 && endpoint.is_account_throttled(&body);
+            let account_throttled =
+                account_rate_limited && self.token_manager.get_account_throttle_failover();
+            let capacity_limited =
+                is_429 && !account_rate_limited && is_model_capacity_limited(&body);
+
             if matches!(status.as_u16(), 408 | 429) || status.is_server_error() {
                 // 先对主端点这一跳分类并**立即**发射 trace——必须在备用桶降级之前发射，保证链路里
                 // 主端点行排在备用桶行之前，顺序与真实调用一致。下方「账号级风控」「瞬态重试」两个
                 // 分支因此不再重复发射本跳，仅保留控制流。
-                let account_throttled = status.as_u16() == 429
-                    && self.token_manager.get_account_throttle_failover()
-                    && endpoint.is_account_throttled(&body);
                 Self::emit_attempt(
                     sink, attempt, ctx.id, endpoint_name, Some(status.as_u16()),
                     if account_throttled {
@@ -1396,6 +1604,9 @@ impl KiroProvider {
                                 outcome::SUCCESS, None, fb_start,
                             );
                             self.token_manager.report_success(ctx.id);
+                            if let Some(session) = session.as_deref() {
+                                self.token_manager.bind_session(session, ctx.id);
+                            }
                             tracing::info!(
                                 "凭据 #{} 在备用端点 [{}] 成功（主端点 [{}] 此前 429）",
                                 ctx.id,
@@ -1425,6 +1636,9 @@ impl KiroProvider {
                                 sink, attempt, ctx.id, fb_name, None,
                                 outcome::NETWORK_ERROR, Some(&e.to_string()), fb_start,
                             );
+                            if is_upstream_timeout(&e) {
+                                return Err(e);
+                            }
                             tracing::warn!(
                                 "备用端点 [{}] 请求发送失败（{}），尝试链中下一个桶",
                                 fb_name,
@@ -1433,7 +1647,29 @@ impl KiroProvider {
                         }
                     }
                 }
-                // 整条降级链都失败，落回主端点 429 分类处理。
+                // 整条降级链都失败。模型暂时不可用：只让本次请求失败并返回 503，
+                // 不重试、不换号，也不做跨请求的模型冷却。
+                if is_model_temporarily_unavailable(&body)
+                    && let Some(error) = model_unavailable_error
+                {
+                    tracing::warn!(
+                        "API 请求失败（上游模型暂时不可用，返回 503）: {} {}",
+                        status,
+                        body
+                    );
+                    return Err(error.into());
+                }
+                // 非账号级 429 的网关内重试已关闭：直接交给客户端退避。
+                if is_429 && !account_throttled && !self.token_manager.model_api_429_retry_enabled() {
+                    tracing::warn!(
+                        "API 请求失败（普通 429 自动重试已关闭，直接返回客户端）: {}",
+                        body
+                    );
+                    return Err(rate_limit_error
+                        .unwrap_or_else(|| UpstreamRateLimitError::new(None))
+                        .into());
+                }
+                // 落回主端点 429 分类处理。
                 if status.as_u16() == 429
                     && !account_throttled
                     && rate_limit_error
@@ -1444,7 +1680,8 @@ impl KiroProvider {
                 }
                 let switch_on_ordinary_429 =
                     retry_mode == RetryMode::Failover || retry_policy.credential_switch_on_429;
-                if status.as_u16() == 429 && !account_throttled && switch_on_ordinary_429 {
+                // 容量类 429 换号无意义，跳过切号，落入下方原号退避重试。
+                if is_429 && !account_throttled && !capacity_limited && switch_on_ordinary_429 {
                     request_throttled_ids.insert(ctx.id);
                     if self.token_manager.has_available_excluding(
                         model.as_deref(),
@@ -1487,12 +1724,33 @@ impl KiroProvider {
                 }
             }
 
-            // 429 + suspicious activity = 账号级临时风控
-            // 仅当前凭据被针对，故障转移到其它凭据可立即恢复（受配置开关控制）。
-            if status.as_u16() == 429
-                && self.token_manager.get_account_throttle_failover()
-                && endpoint.is_account_throttled(&body)
-            {
+            // 账号级限流：仅当前凭据被针对，故障转移到其它凭据可立即恢复（受配置开关控制）。
+            if account_throttled {
+                // 命中次数未达 accountThrottleMinHits：原号退避后重试，不冷却。
+                let (hits, should_cool) = self.token_manager.record_account_throttle_hit(ctx.id);
+                if !should_cool {
+                    let delay_ms = self.token_manager.get_account_throttle_retry_delay_ms();
+                    tracing::warn!(
+                        "API 请求失败（账号级限流，凭据 #{} 第 {}/{} 次命中，未达冷却阈值，退避 {}ms 后重试，尝试 {}/{}）: {}",
+                        ctx.id,
+                        hits,
+                        self.token_manager.get_account_throttle_min_hits(),
+                        delay_ms,
+                        attempt + 1,
+                        max_retries,
+                        body
+                    );
+                    let rate_limit = rate_limit_error.unwrap_or_else(|| UpstreamRateLimitError::new(None));
+                    if !rate_limit.should_retry_locally() {
+                        return Err(rate_limit.into());
+                    }
+                    last_error = Some(rate_limit.into());
+                    if delay_ms > 0 && attempt + 1 < max_retries {
+                        sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    continue;
+                }
+
                 let cooldown_secs = self
                     .token_manager
                     .get_account_throttle_cooldown_secs()
@@ -1534,15 +1792,12 @@ impl KiroProvider {
                 continue;
             }
 
-            // 429 + suspicious activity，但账号级风控转移**已关闭**：打日志说明，让开关效果可见。
-            // 不冷却、不换号，按普通瞬态 429 落入下方退避重试。
-            if status.as_u16() == 429
-                && !self.token_manager.get_account_throttle_failover()
-                && endpoint.is_account_throttled(&body)
-            {
+            // 账号级限流，但账号风控转移**已关闭**：打日志说明，让开关效果可见。
+            // 不冷却，按普通 429 策略处理。
+            if account_rate_limited && !account_throttled {
                 tracing::warn!(
-                    "检测到账号级风控（suspicious activity，凭据 #{}），但账号风控转移已关闭 \
-                     (account_throttle_failover=false)，按普通 429 退避重试（不冷却、不换号）",
+                    "检测到账号级限流（凭据 #{}），但账号风控转移已关闭 \
+                     (account_throttle_failover=false)，按普通 429 策略处理（不冷却）",
                     ctx.id
                 );
             }
@@ -1689,6 +1944,19 @@ impl KiroProvider {
             .get("userInputMessage")?
             .get("modelId")?
             .as_str()
+            .map(|s| s.to_string())
+    }
+
+    /// 从请求体中提取会话标识 `conversationState.conversationId`
+    fn extract_session_from_request(request_body: &str) -> Option<String> {
+        use serde_json::Value;
+
+        let json: Value = serde_json::from_str(request_body).ok()?;
+        json.get("conversationState")?
+            .get("conversationId")?
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
     }
 
@@ -2114,5 +2382,497 @@ mod history_reasoning_strip_tests {
             strip_history_reasoning_content(&json!({"conversationState": {"history": []}}).to_string())
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod upstream_connection_tests {
+    use super::*;
+    use crate::model::config::Config;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// 把请求发到本地测试服务的端点，不附加任何端点特有头。
+    struct LocalEndpoint {
+        url: String,
+    }
+
+    impl KiroEndpoint for LocalEndpoint {
+        fn name(&self) -> &'static str {
+            "local"
+        }
+        fn api_url(&self, _ctx: &RequestContext<'_>) -> String {
+            self.url.clone()
+        }
+        fn mcp_url(&self, _ctx: &RequestContext<'_>) -> String {
+            self.url.clone()
+        }
+        fn decorate_api(&self, req: reqwest::RequestBuilder, _ctx: &RequestContext<'_>) -> reqwest::RequestBuilder {
+            req
+        }
+        fn decorate_mcp(&self, req: reqwest::RequestBuilder, _ctx: &RequestContext<'_>) -> reqwest::RequestBuilder {
+            req
+        }
+        fn transform_api_body(&self, body: &str, _ctx: &RequestContext<'_>) -> String {
+            body.to_string()
+        }
+    }
+
+    fn provider_for(addr: std::net::SocketAddr, read_timeout_secs: u64) -> KiroProvider {
+        // Config 含私有字段，不能用结构体更新语法，经反序列化构造。
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "upstreamReadTimeoutSecs": read_timeout_secs,
+        }))
+        .unwrap();
+        let credential = KiroCredentials {
+            kiro_api_key: Some("ksk_test_key".to_string()),
+            ..KiroCredentials::default()
+        };
+        let manager = MultiTokenManager::new(config, vec![credential], None, None, false).unwrap();
+
+        let mut endpoints: HashMap<String, Arc<dyn KiroEndpoint>> = HashMap::new();
+        endpoints.insert(
+            "local".to_string(),
+            Arc::new(LocalEndpoint {
+                url: format!("http://{addr}/"),
+            }),
+        );
+        KiroProvider::with_proxy(Arc::new(manager), None, endpoints, "local".to_string(), None)
+    }
+
+    /// 读完一个带 Content-Length 的请求，返回请求头文本；连接关闭时返回 None。
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<String> {
+        let mut buf = Vec::new();
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let mut chunk = [0u8; 2048];
+            let n = socket.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+        let content_length: usize = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        let mut remaining = (header_end + content_length).saturating_sub(buf.len());
+        while remaining > 0 {
+            let mut chunk = [0u8; 2048];
+            let n = socket.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            remaining = remaining.saturating_sub(n);
+        }
+        Some(head)
+    }
+
+    /// 上游连接要在请求之间复用：两次调用只建立一条连接，且不再发送 `Connection: close`。
+    #[tokio::test]
+    async fn upstream_connection_is_reused_across_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let heads = Arc::new(Mutex::new(Vec::<String>::new()));
+        {
+            let accepted = accepted.clone();
+            let heads = heads.clone();
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    let heads = heads.clone();
+                    tokio::spawn(async move {
+                        while let Some(head) = read_request(&mut socket).await {
+                            heads.lock().push(head);
+                            if socket
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        let provider = provider_for(addr, 5);
+        for _ in 0..2 {
+            let result = provider.call_api("{}", None, None).await.unwrap();
+            assert_eq!(result.response.text().await.unwrap(), "ok");
+        }
+
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "第二次请求应复用已有连接");
+        let heads = heads.lock();
+        assert_eq!(heads.len(), 2);
+        for head in heads.iter() {
+            assert!(!head.contains("connection: close"), "不应再强制关闭连接: {head}");
+        }
+    }
+
+    /// 上游接受连接后不返回响应：读超时到期后立即以 `UpstreamTimeoutError` 结束，
+    /// 不在同一次调用里重试（否则客户端要多等好几轮读超时）。
+    #[tokio::test]
+    async fn silent_upstream_fails_fast_with_timeout_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        {
+            let accepted = accepted.clone();
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((socket, _)) = listener.accept().await {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    held.push(socket);
+                }
+            });
+        }
+
+        let provider = provider_for(addr, 1);
+        let started = Instant::now();
+        let error = match provider.call_api("{}", None, None).await {
+            Ok(_) => panic!("静默的上游不应返回成功"),
+            Err(error) => error,
+        };
+
+        assert!(
+            error.downcast_ref::<UpstreamTimeoutError>().is_some(),
+            "应为类型化的上游超时，实际: {error:?}"
+        );
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "超时后不应重试");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "应在一个读超时周期内返回，实际耗时 {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 上游直接拒绝连接属于普通网络错误：保留原有的重试行为，不映射为超时。
+    #[tokio::test]
+    async fn refused_connection_is_not_reported_as_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let provider = provider_for(addr, 1);
+        let error = match provider.call_api("{}", None, None).await {
+            Ok(_) => panic!("连接被拒绝时不应返回成功"),
+            Err(error) => error,
+        };
+        assert!(
+            error.downcast_ref::<UpstreamTimeoutError>().is_none(),
+            "连接失败不应被当成上游响应超时: {error:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod rate_limit_classification_tests {
+    use super::*;
+    use crate::model::config::Config;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// 在请求头中标出凭据 ID，便于测试服务按凭据返回不同响应。
+    struct TaggingEndpoint {
+        url: String,
+    }
+
+    impl KiroEndpoint for TaggingEndpoint {
+        fn name(&self) -> &'static str {
+            "local"
+        }
+        fn api_url(&self, _ctx: &RequestContext<'_>) -> String {
+            self.url.clone()
+        }
+        fn mcp_url(&self, _ctx: &RequestContext<'_>) -> String {
+            self.url.clone()
+        }
+        fn decorate_api(&self, req: reqwest::RequestBuilder, ctx: &RequestContext<'_>) -> reqwest::RequestBuilder {
+            req.header("x-cred", ctx.credentials.id.unwrap_or(0).to_string())
+        }
+        fn decorate_mcp(&self, req: reqwest::RequestBuilder, ctx: &RequestContext<'_>) -> reqwest::RequestBuilder {
+            req.header("x-cred", ctx.credentials.id.unwrap_or(0).to_string())
+        }
+        fn transform_api_body(&self, body: &str, _ctx: &RequestContext<'_>) -> String {
+            body.to_string()
+        }
+    }
+
+    type Script = Arc<dyn Fn(u64, usize) -> (u16, String) + Send + Sync>;
+
+    /// 启动测试服务。`script(凭据 ID, 该凭据第几次请求)` 返回 (状态码, 响应体)。
+    /// 返回地址与按顺序记录的凭据 ID。
+    async fn serve(script: Script) -> (std::net::SocketAddr, Arc<Mutex<Vec<u64>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen_task = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let seen = seen_task.clone();
+                let script = script.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let mut buf = Vec::new();
+                        let header_end = loop {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                            let mut chunk = [0u8; 4096];
+                            match socket.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+                        let field = |name: &str| {
+                            head.lines()
+                                .find_map(|line| line.strip_prefix(name))
+                                .map(|v| v.trim().to_string())
+                        };
+                        let length: usize =
+                            field("content-length:").and_then(|v| v.parse().ok()).unwrap_or(0);
+                        let mut remaining = (header_end + length).saturating_sub(buf.len());
+                        while remaining > 0 {
+                            let mut chunk = [0u8; 4096];
+                            match socket.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => remaining = remaining.saturating_sub(n),
+                            }
+                        }
+                        let cred: u64 = field("x-cred:").and_then(|v| v.parse().ok()).unwrap_or(0);
+                        let nth = {
+                            let mut seen = seen.lock();
+                            seen.push(cred);
+                            seen.iter().filter(|id| **id == cred).count()
+                        };
+                        let (status, body) = script(cred, nth);
+                        let response = format!(
+                            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if socket.write_all(response.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    fn provider(addr: std::net::SocketAddr, config: serde_json::Value, ids: &[u64]) -> KiroProvider {
+        let config: Config = serde_json::from_value(config).unwrap();
+        let creds = ids
+            .iter()
+            .map(|id| KiroCredentials {
+                id: Some(*id),
+                priority: *id as u32,
+                kiro_api_key: Some(format!("ksk_test_{id}")),
+                ..KiroCredentials::default()
+            })
+            .collect();
+        let manager = MultiTokenManager::new(config, creds, None, None, false).unwrap();
+        let mut endpoints: HashMap<String, Arc<dyn KiroEndpoint>> = HashMap::new();
+        endpoints.insert(
+            "local".to_string(),
+            Arc::new(TaggingEndpoint {
+                url: format!("http://{addr}/"),
+            }),
+        );
+        KiroProvider::with_proxy(Arc::new(manager), None, endpoints, "local".to_string(), None)
+    }
+
+    fn priority_config(extra: serde_json::Value) -> serde_json::Value {
+        let mut config = serde_json::json!({"loadBalancingMode": "priority"});
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        config
+    }
+
+    const ACCOUNT_429: &str = r#"{"message":"slow down","reason":"USER_REQUEST_RATE_EXCEEDED"}"#;
+    const CAPACITY_429: &str =
+        r#"{"message":"I am experiencing high traffic","reason":"INSUFFICIENT_MODEL_CAPACITY"}"#;
+    const SUSPENDED_403: &str = r#"{"message":"Your User ID is temporarily suspended.","reason":"TEMPORARILY_SUSPENDED"}"#;
+
+    /// 会话粘性：会话在 #2 成功后被绑定，#1 恢复后同会话仍落在 #2，新会话按负载均衡选 #1。
+    #[tokio::test]
+    async fn session_sticks_to_credential_that_served_it() {
+        let first_hit = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag = first_hit.clone();
+        let (addr, seen) = serve(Arc::new(move |cred, _| {
+            // #1 第一次返回账号级 429，让会话切到 #2 并绑定；之后 #1 正常
+            if cred == 1 && flag.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                (429, ACCOUNT_429.into())
+            } else {
+                (200, "ok".into())
+            }
+        }))
+        .await;
+        // least_conn 每次重新选号（空闲时按优先级），可区分粘性与 priority 模式的 current_id 惯性
+        let provider = provider(addr, serde_json::json!({"loadBalancingMode": "least_conn"}), &[1, 2]);
+        let body_a = r#"{"conversationState":{"conversationId":"sess-A"}}"#;
+        let body_b = r#"{"conversationState":{"conversationId":"sess-B"}}"#;
+
+        assert_eq!(provider.call_api(body_a, None, None).await.unwrap().credential_id, 2);
+        // #1 的账号级冷却仍在，先解除，确认粘性而非冷却决定了选号
+        provider.token_manager.set_disabled(1, false).unwrap();
+        assert_eq!(provider.call_api(body_a, None, None).await.unwrap().credential_id, 2);
+        assert_eq!(provider.call_api(body_b, None, None).await.unwrap().credential_id, 1);
+        assert_eq!(*seen.lock(), vec![1, 2, 2, 1]);
+
+        let stats = provider.token_manager.session_affinity().stats();
+        assert_eq!(stats.hits, 1);
+        assert_eq!(stats.misses, 2, "两个会话各有一次首轮 miss");
+        assert_eq!(stats.active_bindings, 2);
+    }
+
+    #[test]
+    fn extract_session_reads_conversation_id() {
+        assert_eq!(
+            KiroProvider::extract_session_from_request(
+                r#"{"conversationState":{"conversationId":" c1 "}}"#
+            )
+            .as_deref(),
+            Some("c1")
+        );
+        assert_eq!(
+            KiroProvider::extract_session_from_request(r#"{"conversationState":{"conversationId":""}}"#),
+            None
+        );
+        assert_eq!(KiroProvider::extract_session_from_request("{}"), None);
+    }
+
+    #[tokio::test]
+    async fn account_429_by_reason_switches_credential() {
+        let (addr, seen) = serve(Arc::new(|cred, _| {
+            if cred == 1 { (429, ACCOUNT_429.into()) } else { (200, "ok".into()) }
+        }))
+        .await;
+        let provider = provider(addr, priority_config(serde_json::json!({})), &[1, 2]);
+
+        let result = provider.call_api("{}", None, None).await.unwrap();
+        assert_eq!(result.credential_id, 2);
+        assert_eq!(*seen.lock(), vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn capacity_429_retries_on_same_credential() {
+        let (addr, seen) = serve(Arc::new(|cred, nth| {
+            if cred == 1 && nth == 1 { (429, CAPACITY_429.into()) } else { (200, "ok".into()) }
+        }))
+        .await;
+        let provider = provider(addr, priority_config(serde_json::json!({})), &[1, 2]);
+
+        let result = provider.call_api("{}", None, None).await.unwrap();
+        assert_eq!(result.credential_id, 1, "容量类 429 应原号重试");
+        assert_eq!(*seen.lock(), vec![1, 1]);
+    }
+
+    #[tokio::test]
+    async fn ordinary_429_is_returned_when_model_api_retry_disabled() {
+        let (addr, seen) = serve(Arc::new(|_, _| (429, CAPACITY_429.into()))).await;
+        let provider = provider(
+            addr,
+            priority_config(serde_json::json!({"modelApi429RetryEnabled": false})),
+            &[1, 2],
+        );
+
+        let error = provider.call_api("{}", None, None).await.err().unwrap();
+        assert!(error.downcast_ref::<UpstreamRateLimitError>().is_some());
+        assert_eq!(*seen.lock(), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn account_429_below_min_hits_retries_same_credential() {
+        let (addr, seen) = serve(Arc::new(|cred, nth| {
+            if cred == 1 && nth == 1 { (429, ACCOUNT_429.into()) } else { (200, "ok".into()) }
+        }))
+        .await;
+        let provider = provider(
+            addr,
+            priority_config(serde_json::json!({
+                "accountThrottleMinHits": 2,
+                "accountThrottleRetryDelayMs": 0
+            })),
+            &[1, 2],
+        );
+
+        let result = provider.call_api("{}", None, None).await.unwrap();
+        assert_eq!(result.credential_id, 1);
+        assert_eq!(*seen.lock(), vec![1, 1]);
+    }
+
+    #[tokio::test]
+    async fn model_temporarily_unavailable_returns_typed_503_without_retry() {
+        let (addr, seen) = serve(Arc::new(|_, _| {
+            (500, r#"{"message":"busy","reason":"MODEL_TEMPORARILY_UNAVAILABLE"}"#.into())
+        }))
+        .await;
+        let provider = provider(addr, priority_config(serde_json::json!({})), &[1, 2]);
+
+        let error = provider.call_api("{}", None, None).await.err().unwrap();
+        let unavailable = error
+            .downcast_ref::<UpstreamModelUnavailableError>()
+            .expect("应返回类型化的模型不可用错误");
+        assert_eq!(unavailable.retry_after(), "5");
+        assert_eq!(*seen.lock(), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn suspended_credential_is_disabled_and_request_fails_over() {
+        let (addr, seen) = serve(Arc::new(|cred, _| {
+            if cred == 1 { (403, SUSPENDED_403.into()) } else { (200, "ok".into()) }
+        }))
+        .await;
+        let provider = provider(addr, priority_config(serde_json::json!({})), &[1, 2]);
+
+        let result = provider.call_api("{}", None, None).await.unwrap();
+        assert_eq!(result.credential_id, 2);
+        assert_eq!(*seen.lock(), vec![1, 2]);
+        let snapshot = provider.token_manager.snapshot();
+        let first = snapshot.entries.iter().find(|e| e.id == 1).unwrap();
+        assert!(first.disabled);
+        assert_eq!(first.disabled_reason.as_deref(), Some("Suspended"));
+    }
+
+    #[tokio::test]
+    async fn suspended_detection_can_be_disabled() {
+        let (addr, _seen) = serve(Arc::new(|cred, _| {
+            if cred == 1 { (403, SUSPENDED_403.into()) } else { (200, "ok".into()) }
+        }))
+        .await;
+        let provider = provider(
+            addr,
+            priority_config(serde_json::json!({"suspendedDetectionEnabled": false})),
+            &[1, 2],
+        );
+
+        provider.call_api("{}", None, None).await.unwrap();
+        let snapshot = provider.token_manager.snapshot();
+        let first = snapshot.entries.iter().find(|e| e.id == 1).unwrap();
+        assert_ne!(first.disabled_reason.as_deref(), Some("Suspended"));
+    }
+
+    #[tokio::test]
+    async fn mcp_account_429_switches_credential() {
+        let (addr, seen) = serve(Arc::new(|cred, _| {
+            if cred == 1 { (429, ACCOUNT_429.into()) } else { (200, "{}".into()) }
+        }))
+        .await;
+        let provider = provider(addr, priority_config(serde_json::json!({})), &[1, 2]);
+
+        provider.call_mcp("{}", None).await.unwrap();
+        assert_eq!(*seen.lock(), vec![1, 2]);
     }
 }

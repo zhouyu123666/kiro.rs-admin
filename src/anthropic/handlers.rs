@@ -31,7 +31,7 @@ use uuid::Uuid;
 use super::converter::{ConversionError, convert_request_with_mode};
 use super::middleware::{AppState, KeyContext};
 use super::stream::{
-    BufferedStreamContext, SseEvent, StreamContext, UPSTREAM_EMPTY_COMPLETION_MESSAGE,
+    SseEvent, StreamContext, UPSTREAM_EMPTY_COMPLETION_MESSAGE,
 };
 use super::types::{
     CountTokensRequest, CountTokensResponse, ErrorResponse, MessagesRequest, Model, ModelsResponse,
@@ -336,6 +336,39 @@ pub(super) fn map_provider_error(err: Error) -> Response {
             response.headers_mut().insert(header::RETRY_AFTER, value);
         }
         return response;
+    }
+
+    if let Some(unavailable) =
+        err.downcast_ref::<crate::kiro::error::UpstreamModelUnavailableError>()
+    {
+        tracing::warn!(error = %err, "上游模型暂时不可用（映射为 503）");
+        let mut response = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse::new(
+                "overloaded_error",
+                "Upstream model is temporarily unavailable. Retry later.",
+            )),
+        )
+            .into_response();
+        if let Ok(value) = unavailable.retry_after().parse::<header::HeaderValue>() {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        return response;
+    }
+
+    if err
+        .downcast_ref::<crate::kiro::error::UpstreamTimeoutError>()
+        .is_some()
+    {
+        tracing::warn!(error = %err, "上游响应超时（映射为 504）");
+        return (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(ErrorResponse::new(
+                "api_error",
+                "Upstream timed out before returning a response.",
+            )),
+        )
+            .into_response();
     }
 
     let err_str = err.to_string();
@@ -1059,6 +1092,7 @@ async fn handle_stream_request(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-cache")
+        .header("x-accel-buffering", "no")
         .header(header::CONNECTION, "keep-alive")
         .body(Body::from_stream(stream))
         .unwrap()
@@ -1157,9 +1191,19 @@ fn create_sse_stream(
                             // 流结束，发送最终事件（generate_final_events 内部会 finish()
                             // 累积器，据此判定是否有半截 / 非法工具调用 JSON）。
                             let final_events = ctx.generate_final_events();
-                            if let Some(message) = ctx.tool_json_error_message() {
+                            if let Some(message) = ctx.tool_stream_refusal_message() {
+                                // 拒答打断了参数已逐片转发的工具调用：以 error 结束，不记成功。
+                                record_stream_usage(&hook, &ctx, credential_id, "error");
+                                tracer.finalize(
+                                    "error",
+                                    Some("upstream_refusal"),
+                                    Some(message),
+                                    None,
+                                    stream_trace_usage(&ctx),
+                                );
+                            } else if let Some(message) = ctx.tool_json_error_message() {
                                 // 工具调用 JSON 半截 / 非法：实时流已回 200，无法改状态码，
-                                // 只能记 error 并让 generate_final_events 补发的 `error` 事件透传给客户端。
+                                // 只能记 error；generate_final_events 已以 `error` 事件结束且未关闭工具块。
                                 record_stream_usage(&hook, &ctx, credential_id, "error");
                                 tracer.finalize(
                                     "error",
@@ -1770,9 +1814,9 @@ pub async fn count_tokens(
 
 /// POST /cc/v1/messages
 ///
-/// Claude Code 兼容端点，与 /v1/messages 的区别在于：
-/// - 流式响应会等待 kiro 端返回 contextUsageEvent 后再发送 message_start
-/// - message_start 中的 input_tokens 是从 contextUsageEvent 计算的准确值
+/// Claude Code 兼容端点。流式响应与 /v1/messages 一样边收边发：
+/// message_start 中的 input_tokens 是本地估算值，最终 message_delta.usage
+/// 携带上游精确用量。
 pub async fn post_messages_cc(
     State(state): State<AppState>,
     Extension(key_ctx): Extension<KeyContext>,
@@ -1964,16 +2008,17 @@ pub async fn post_messages_cc(
     tracer.mark_stage("serialize", stage_serialize_ms);
 
     if is_stream {
-        // 流式响应（缓冲模式）
-        handle_stream_request_buffered(
+        // 流式响应：与 /v1/messages 相同的实时流。message_start 先用本地估算的
+        // input_tokens，最终 message_delta 携带上游精确用量（上游 v0.9.2 同款取舍）。
+        handle_stream_request(
             provider,
             &request_body,
             &model,
+            compute_metering,
             thinking_enabled,
             tool_name_map,
             known_tool_names,
             hook,
-            compute_metering,
             tracer,
             key_ctx.group.clone(),
         )
@@ -1995,222 +2040,6 @@ pub async fn post_messages_cc(
         )
         .await
     }
-}
-
-/// 处理流式请求（缓冲版本）
-///
-/// 与 `handle_stream_request` 不同，此函数会缓冲所有事件直到流结束，
-/// 然后用从 contextUsageEvent 计算的正确 input_tokens 生成 message_start 事件。
-async fn handle_stream_request_buffered(
-    provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
-    request_body: &str,
-    model: &str,
-    thinking_enabled: bool,
-    tool_name_map: std::collections::HashMap<String, String>,
-    known_tool_names: std::collections::HashSet<String>,
-    hook: UsageRecordHook,
-    // 延迟计量：上游返回后才求值，不阻塞首字（详见 handle_stream_request 说明）。
-    compute_metering: impl FnOnce(u64) -> RequestMetering,
-    tracer: std::sync::Arc<RequestTracer>,
-    group: Option<String>,
-) -> Response {
-    // 调用 Kiro API（支持多凭据故障转移）
-    let call_result = match provider
-        .call_api_stream(request_body, Some(tracer.as_ref()), group.as_deref())
-        .await
-    {
-        Ok(resp) => resp,
-        Err(e) => {
-            let metering = compute_metering(0);
-            hook.record(0, metering.input_tokens, 0, 0, 0, 0.0, "error");
-            tracer.finalize(
-                "error",
-                last_attempt_outcome(&tracer),
-                Some(&e.to_string()),
-                None,
-                TraceUsage::zero(),
-            );
-            return map_provider_error(e);
-        }
-    };
-    let response = call_result.response;
-    let credential_id = call_result.credential_id;
-
-    // 上游已返回：此刻求值计量，不阻塞首字。
-    let stage_metering_start = Instant::now();
-    let metering = compute_metering(credential_id);
-    tracer.mark_stage("metering", stage_metering_start.elapsed());
-
-    // 创建缓冲流处理上下文
-    let mut ctx = BufferedStreamContext::new(
-        model,
-        metering.input_tokens,
-        thinking_enabled,
-        tool_name_map,
-        known_tool_names,
-    );
-    ctx.set_cache_usage(metering.cache_usage, metering.cache_meter);
-
-    // 创建缓冲 SSE 流
-    let stream = create_buffered_sse_stream(response, ctx, hook, credential_id, tracer);
-
-    // 返回 SSE 响应
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header(header::CONNECTION, "keep-alive")
-        .body(Body::from_stream(stream))
-        .unwrap()
-}
-
-/// 创建缓冲 SSE 事件流
-///
-/// 工作流程：
-/// 1. 等待上游流完成，期间只发送 ping 保活信号
-/// 2. 使用 StreamContext 的事件处理逻辑处理所有 Kiro 事件，结果缓存
-/// 3. 流结束后，用正确的 input_tokens 更正 message_start 事件
-/// 4. 一次性发送所有事件
-fn create_buffered_sse_stream(
-    response: reqwest::Response,
-    ctx: BufferedStreamContext,
-    hook: UsageRecordHook,
-    credential_id: u64,
-    tracer: std::sync::Arc<RequestTracer>,
-) -> impl Stream<Item = Result<Bytes, Infallible>> {
-    let body_stream = response.bytes_stream();
-
-    stream::unfold(
-        (
-            body_stream,
-            ctx,
-            EventStreamDecoder::new(),
-            false,
-            interval(Duration::from_secs(PING_INTERVAL_SECS)),
-            hook,
-            credential_id,
-            tracer,
-            0u64,
-        ),
-        |(mut body_stream, mut ctx, mut decoder, finished, mut ping_interval, hook, credential_id, tracer, mut sent_bytes)| async move {
-            if finished {
-                return None;
-            }
-
-            loop {
-                tokio::select! {
-                    // 使用 biased 模式，优先检查 ping 定时器
-                    // 避免在上游 chunk 密集时 ping 被"饿死"
-                    biased;
-
-                    // 优先检查 ping 保活（等待期间唯一发送的数据）
-                    _ = ping_interval.tick() => {
-                        tracing::trace!("发送 ping 保活事件（缓冲模式）");
-                        let bytes: Vec<Result<Bytes, Infallible>> = vec![Ok(create_ping_sse())];
-                        return Some((stream::iter(bytes), (body_stream, ctx, decoder, false, ping_interval, hook, credential_id, tracer, sent_bytes)));
-                    }
-
-                    // 然后处理数据流
-                    chunk_result = body_stream.next() => {
-                        match chunk_result {
-                            Some(Ok(chunk)) => {
-                                tracer.mark_first_token();
-                                sent_bytes += chunk.len() as u64;
-                                // 解码事件
-                                if let Err(e) = decoder.feed(&chunk) {
-                                    tracing::warn!("缓冲区溢出: {}", e);
-                                }
-
-                                for result in decoder.decode_iter() {
-                                    match result {
-                                        Ok(frame) => {
-                                            if let Ok(event) = Event::from_frame(frame) {
-                                                // 缓冲事件（复用 StreamContext 的处理逻辑）
-                                                ctx.process_and_buffer(&event);
-                                            }
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!("解码事件失败: {}", e);
-                                        }
-                                    }
-                                }
-                                // 继续读取下一个 chunk，不发送任何数据
-                            }
-                            Some(Err(e)) => {
-                                tracing::error!("读取响应流失败: {}", e);
-                                // 发生错误，完成处理并返回所有事件
-                                let all_events = ctx.finish_and_get_all_events_interrupted();
-                                let (i, o, cc, cr, credits) = ctx.final_usage();
-                                hook.record(credential_id, i, o, cc, cr, credits, "error");
-                                // 缓冲模式 chunk 读取失败：上游中途断流
-                                tracer.finalize(
-                                    "interrupted",
-                                    Some(outcome::STREAM_INTERRUPTED),
-                                    Some(&e.to_string()),
-                                    Some(sent_bytes),
-                                    TraceUsage {
-                                        input_tokens: i.max(0) as u64,
-                                        output_tokens: o.max(0) as u64,
-                                        cache_creation_tokens: cc.max(0) as u64,
-                                        cache_read_tokens: cr.max(0) as u64,
-                                        credits: if credits.is_finite() && credits > 0.0 { credits } else { 0.0 },
-                                    },
-                                );
-                                let bytes: Vec<Result<Bytes, Infallible>> = all_events
-                                    .into_iter()
-                                    .map(|e| Ok(Bytes::from(e.to_sse_string())))
-                                    .collect();
-                                return Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval, hook, credential_id, tracer, sent_bytes)));
-                            }
-                            None => {
-                                // 流结束，完成处理并返回所有事件（已更正 input_tokens）。
-                                // finish_and_get_all_events 内部会 finish() 累积器；若有半截 /
-                                // 非法工具调用 JSON，error 事件已随缓冲发出，这里据此记 error。
-                                let all_events = ctx.finish_and_get_all_events();
-                                let (i, o, cc, cr, credits) = ctx.final_usage();
-                                let trace_usage = TraceUsage {
-                                    input_tokens: i.max(0) as u64,
-                                    output_tokens: o.max(0) as u64,
-                                    cache_creation_tokens: cc.max(0) as u64,
-                                    cache_read_tokens: cr.max(0) as u64,
-                                    credits: if credits.is_finite() && credits > 0.0 { credits } else { 0.0 },
-                                };
-                                if let Some(message) = ctx.tool_json_error_message() {
-                                    hook.record(credential_id, i, o, cc, cr, credits, "error");
-                                    tracer.finalize(
-                                        "error",
-                                        Some(outcome::BAD_REQUEST),
-                                        Some(&message),
-                                        None,
-                                        trace_usage,
-                                    );
-                                } else if ctx.has_empty_completion_error() {
-                                    hook.record(credential_id, i, o, cc, cr, credits, "error");
-                                    tracer.finalize(
-                                        "error",
-                                        Some(outcome::EMPTY_RESPONSE),
-                                        Some(UPSTREAM_EMPTY_COMPLETION_MESSAGE),
-                                        None,
-                                        trace_usage,
-                                    );
-                                } else {
-                                    ctx.commit_cache();
-                                    hook.record(credential_id, i, o, cc, cr, credits, "success");
-                                    tracer.finalize("success", None, None, None, trace_usage);
-                                }
-                                let bytes: Vec<Result<Bytes, Infallible>> = all_events
-                                    .into_iter()
-                                    .map(|e| Ok(Bytes::from(e.to_sse_string())))
-                                    .collect();
-                                return Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval, hook, credential_id, tracer, sent_bytes)));
-                            }
-                        }
-                    }
-                }
-            }
-        },
-    )
-    .flatten()
 }
 
 #[cfg(test)]
@@ -2323,6 +2152,22 @@ mod tests {
         assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "1800");
     }
 
+    #[tokio::test]
+    async fn upstream_model_unavailable_maps_to_503_overloaded() {
+        let err = crate::kiro::error::UpstreamModelUnavailableError::from_headers(
+            &http::HeaderMap::new(),
+        );
+        let resp = map_provider_error(err.into());
+
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "5");
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["type"], "overloaded_error");
+    }
+
     #[test]
     fn upstream_rate_limit_drops_invalid_retry_after() {
         let err =
@@ -2331,6 +2176,88 @@ mod tests {
 
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(resp.headers().get(header::RETRY_AFTER).is_none());
+    }
+
+    #[tokio::test]
+    async fn upstream_timeout_maps_to_504() {
+        // 接受连接后不回任何数据，制造一个真实的 reqwest 读超时。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _held = listener.accept().await;
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        let client = crate::http_client::build_client_with_timeouts(
+            None,
+            0,
+            crate::model::config::TlsBackend::Rustls,
+            15,
+            1,
+        )
+        .unwrap();
+        let source = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .expect_err("silent upstream must time out");
+
+        let err = crate::kiro::error::UpstreamTimeoutError { source };
+        let resp = map_provider_error(err.into());
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["type"], "api_error");
+        assert_eq!(
+            body["error"]["message"],
+            "Upstream timed out before returning a response."
+        );
+    }
+
+    /// 每个 SSE 响应都要带 `x-accel-buffering: no`，让前置 nginx 对本次响应关闭缓冲。
+    ///
+    /// 走源码扫描而非构造响应：SSE 端点散落在多个模块且构造成本高，
+    /// 风险点恰是「新增端点时忘了带」。
+    #[test]
+    fn every_sse_response_disables_proxy_buffering() {
+        const SSE_CONTENT_TYPE: &str = r#".header(header::CONTENT_TYPE, "text/event-stream")"#;
+        const NO_BUFFERING: &str = r#".header("x-accel-buffering", "no")"#;
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut checked = 0;
+        let mut missing = Vec::new();
+
+        let mut stack = vec![root];
+        while let Some(path) = stack.pop() {
+            for entry in std::fs::read_dir(&path).expect("read src dir") {
+                let p = entry.expect("dir entry").path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                if p.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&p).expect("read rs file");
+                for (idx, _) in src.match_indices(SSE_CONTENT_TYPE) {
+                    checked += 1;
+                    // 头部块紧邻 content-type；按字符截取，避免切断中文注释的 UTF-8 编码。
+                    let tail: String = src[idx..].chars().take(400).collect();
+                    if !tail.contains(NO_BUFFERING) {
+                        let line = src[..idx].lines().count();
+                        missing.push(format!("{}:{}", p.display(), line));
+                    }
+                }
+            }
+        }
+
+        assert!(checked >= 8, "只扫描到 {checked} 个 SSE 响应，断言可能失效");
+        assert!(
+            missing.is_empty(),
+            "以下 SSE 响应缺少 `x-accel-buffering: no`：{missing:?}"
+        );
     }
 
     #[tokio::test]

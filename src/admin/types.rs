@@ -572,6 +572,12 @@ pub struct AccountThrottleConfigResponse {
     pub failover: bool,
     /// 冷却时长（秒）
     pub cooldown_secs: u64,
+    /// 命中窗口内累计多少次账号级 429 才冷却并切换
+    pub min_hits: u32,
+    /// 未达阈值时原号重试前的退避毫秒数
+    pub retry_delay_ms: u64,
+    /// 命中计数窗口（秒）
+    pub hit_window_secs: u64,
 }
 
 /// 更新账号级风控故障转移配置
@@ -584,6 +590,30 @@ pub struct SetAccountThrottleConfigRequest {
     /// 冷却时长（秒）；缺省表示不修改，1..=86400
     #[serde(default)]
     pub cooldown_secs: Option<u64>,
+    /// 命中阈值；缺省表示不修改，1..=100
+    #[serde(default)]
+    pub min_hits: Option<u32>,
+    /// 原号退避毫秒数；缺省表示不修改，0..=60000
+    #[serde(default)]
+    pub retry_delay_ms: Option<u64>,
+    /// 命中窗口秒数；缺省表示不修改，1..=3600
+    #[serde(default)]
+    pub hit_window_secs: Option<u64>,
+}
+
+/// 会话粘性路由配置与统计
+pub type SessionAffinityConfigResponse = crate::kiro::session_affinity::SessionAffinityStats;
+
+/// 更新会话粘性路由配置
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSessionAffinityConfigRequest {
+    /// 是否开启；缺省表示不修改
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// 绑定有效期秒数；缺省表示不修改，60..=86400
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
 }
 
 /// 月度额度重置后自动恢复配置响应

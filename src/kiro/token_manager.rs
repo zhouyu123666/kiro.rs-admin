@@ -13,7 +13,7 @@ use tokio::sync::Mutex as TokioMutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration as StdDuration, Instant};
 
 use crate::http_client::{ProxyConfig, build_client};
@@ -28,6 +28,7 @@ use crate::kiro::model::token_refresh::{
     RefreshResponse,
 };
 use crate::kiro::model::usage_limits::UsageLimitsResponse;
+use crate::kiro::session_affinity::{RouteDecision, SessionAffinity, StickyOutcome};
 use crate::model::config::{Config, RetryMode, RetryPolicy};
 
 /// 检查 Token 是否在指定时间内过期
@@ -923,6 +924,23 @@ struct CredentialEntry {
     /// 最近 60 秒内「对该账号上游发起请求」的时间戳队列（RPM 滑动窗口计数）。
     /// record_request 时 push 队尾并剔除过期项；不持久化，进程重启清空。
     recent_requests: VecDeque<Instant>,
+    /// 账号级 429 在当前命中窗口内的累计次数（`accountThrottleMinHits` 用）。
+    account_throttle_hits: u32,
+    /// 当前账号级 429 命中窗口的起点。
+    account_throttle_window_start: Option<Instant>,
+    /// 自愈后仍未成功调用的连续轮数；成功调用后清零。
+    self_heal_consecutive_rounds: u32,
+    /// 累计自愈次数（仅展示）。
+    self_heal_total_count: u64,
+    /// 最近一次自愈时间，用于最小间隔控制。
+    last_self_heal_at: Option<Instant>,
+}
+
+impl CredentialEntry {
+    fn clear_self_heal_streak(&mut self) {
+        self.self_heal_consecutive_rounds = 0;
+        self.last_self_heal_at = None;
+    }
 }
 
 /// 禁用原因
@@ -940,19 +958,24 @@ enum DisabledReason {
     InvalidRefreshToken,
     /// 凭据配置无效（如 authMethod=api_key 但缺少 kiroApiKey）
     InvalidConfig,
+    /// 上游封禁/停用账号（suspended）。不参与自愈，需人工核实后手动启用。
+    Suspended,
 }
 
 /// 写入凭据文件的 `QuotaExceeded` 禁用原因标识。
 const PERSISTED_QUOTA_EXCEEDED: &str = "QuotaExceeded";
+/// 写入凭据文件的 `Suspended` 禁用原因标识。
+const PERSISTED_SUSPENDED: &str = "Suspended";
 
 impl DisabledReason {
     /// 需要跨重启保留的禁用原因。
     ///
-    /// 只持久化 `QuotaExceeded`：月度额度自动恢复必须在重启后仍能把它和手动禁用
-    /// 区分开。其它原因保持原有行为，重启后一律按手动禁用处理。
+    /// 持久化 `QuotaExceeded` 与 `Suspended`：前者需要在重启后区分月度额度自动恢复，
+    /// 后者需要在重启后仍标明是上游封禁。其它原因保持原有行为，重启后按手动禁用处理。
     fn persisted(self) -> Option<&'static str> {
         match self {
             Self::QuotaExceeded => Some(PERSISTED_QUOTA_EXCEEDED),
+            Self::Suspended => Some(PERSISTED_SUSPENDED),
             _ => None,
         }
     }
@@ -961,6 +984,7 @@ impl DisabledReason {
     fn from_persisted(value: Option<&str>) -> Self {
         match value {
             Some(PERSISTED_QUOTA_EXCEEDED) => Self::QuotaExceeded,
+            Some(PERSISTED_SUSPENDED) => Self::Suspended,
             _ => Self::Manual,
         }
     }
@@ -1027,6 +1051,12 @@ pub struct CredentialEntrySnapshot {
     /// 禁用原因
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled_reason: Option<String>,
+    /// 自愈后仍未成功调用的连续轮数（`> 0` 才返回）
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub self_heal_consecutive_rounds: u32,
+    /// 累计自愈次数（`> 0` 才返回）
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub self_heal_total_count: u64,
     /// 临时冷却剩余秒数（账号级 429 风控）；冷却中且 `> 0` 才返回
     #[serde(skip_serializing_if = "Option::is_none")]
     pub throttled_remaining_secs: Option<u64>,
@@ -1044,6 +1074,14 @@ pub struct CredentialEntrySnapshot {
     pub source_channel: Option<String>,
 }
 
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 /// 凭据管理器状态快照
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1056,6 +1094,25 @@ pub struct ManagerSnapshot {
     pub total: usize,
     /// 可用凭据数量
     pub available: usize,
+}
+
+/// 账号级风控配置的局部更新，`None` 表示不修改。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AccountThrottleUpdate {
+    pub failover: Option<bool>,
+    pub cooldown_secs: Option<u64>,
+    pub min_hits: Option<u32>,
+    pub retry_delay_ms: Option<u64>,
+    pub hit_window_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AccountThrottleSettings {
+    failover: bool,
+    cooldown_secs: u64,
+    min_hits: u32,
+    retry_delay_ms: u64,
+    hit_window_secs: u64,
 }
 
 /// 多凭据 Token 管理器
@@ -1090,6 +1147,14 @@ pub struct MultiTokenManager {
     account_throttle_failover: AtomicBool,
     /// 账号级风控冷却时长（秒，运行时可修改）
     account_throttle_cooldown_secs: AtomicU64,
+    /// 账号级 429 冷却前需要的命中次数（运行时可修改）
+    account_throttle_min_hits: AtomicU32,
+    /// 账号级 429 未达阈值时原号重试前的退避毫秒数（运行时可修改）
+    account_throttle_retry_delay_ms: AtomicU64,
+    /// 账号级 429 命中计数窗口秒数（运行时可修改）
+    account_throttle_hit_window_secs: AtomicU64,
+    /// 规范化后的自定义封禁关键词（小写、去空白、去空串）
+    suspended_ban_keywords: Vec<String>,
     /// 月度额度重置后自动恢复 QuotaExceeded 凭据（运行时可修改）
     quota_reset_recovery_enabled: AtomicBool,
     /// 普通 429 重试策略模式（运行时可修改）
@@ -1100,7 +1165,88 @@ pub struct MultiTokenManager {
     last_stats_save_at: Mutex<Option<Instant>>,
     /// 统计数据是否有未落盘更新
     stats_dirty: AtomicBool,
+    /// 会话 → 凭据 粘性绑定表
+    session_affinity: SessionAffinity,
+    /// 逐凭据模型列表缓存（模型感知路由）
+    model_cache: Mutex<ModelCache>,
 }
+
+/// 单个凭据的模型列表缓存条目
+struct ModelCacheEntry {
+    /// 小写后的模型 ID 集合
+    models: HashSet<String>,
+    refreshed_at: Instant,
+}
+
+/// 逐凭据模型列表缓存。
+///
+/// `known` 是所有缓存条目的模型并集：请求模型不在并集内时（例如 `auto` 或上游列表
+/// 未列出的别名），缓存不足以判定，按 Unknown 处理，避免把所有凭据都误判为不支持。
+#[derive(Default)]
+struct ModelCache {
+    entries: HashMap<u64, ModelCacheEntry>,
+    known: HashSet<String>,
+}
+
+impl ModelCache {
+    fn rebuild_known(&mut self) {
+        self.known = self
+            .entries
+            .values()
+            .flat_map(|e| e.models.iter().cloned())
+            .collect();
+    }
+
+    fn insert(&mut self, id: u64, models: HashSet<String>) {
+        self.entries.insert(
+            id,
+            ModelCacheEntry {
+                models,
+                refreshed_at: Instant::now(),
+            },
+        );
+        self.rebuild_known();
+    }
+
+    fn remove(&mut self, id: u64) {
+        if self.entries.remove(&id).is_some() {
+            self.rebuild_known();
+        }
+    }
+
+    fn support(&self, id: u64, model: Option<&str>) -> CachedModelSupport {
+        let Some(model) = model else {
+            return CachedModelSupport::Unknown;
+        };
+        let Some(entry) = self.entries.get(&id) else {
+            return CachedModelSupport::Unknown;
+        };
+        let model = model.trim().to_ascii_lowercase();
+        if entry.models.contains(&model) {
+            CachedModelSupport::Confirmed
+        } else if self.known.contains(&model) {
+            CachedModelSupport::Unsupported
+        } else {
+            CachedModelSupport::Unknown
+        }
+    }
+}
+
+/// 凭据模型缓存对某个请求模型的判定
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CachedModelSupport {
+    /// 该凭据的模型列表包含请求模型
+    Confirmed,
+    /// 缓存缺失或不足以判定，回退到订阅等级判断
+    Unknown,
+    /// 该凭据的模型列表不含请求模型，而其它凭据的列表含有
+    Unsupported,
+}
+
+/// 模型缓存后台刷新的并发上限
+const MODEL_CACHE_REFRESH_CONCURRENCY: usize = 4;
+/// 单个凭据模型列表拉取超时
+const MODEL_CACHE_FETCH_TIMEOUT: StdDuration = StdDuration::from_secs(15);
 
 /// 每个凭据最大 API 调用失败次数
 const MAX_FAILURES_PER_CREDENTIAL: u32 = 3;
@@ -1158,20 +1304,29 @@ fn group_matches(cred_groups: &[String], group: Option<&str>) -> bool {
     }
 }
 
+/// 判断凭据能否服务该请求（分组 + 模型）。
+///
+/// 模型判定优先使用逐凭据模型缓存：Confirmed 放行、Unsupported 拒绝；
+/// 缓存为 Unknown 时回退到订阅等级判断（FREE 订阅不支持 Opus）。
 fn credential_matches_request(
     credentials: &KiroCredentials,
+    support: CachedModelSupport,
     model: Option<&str>,
     group: Option<&str>,
 ) -> bool {
-    let is_opus = model
-        .map(|m| m.to_ascii_lowercase().contains("opus"))
-        .unwrap_or(false);
-
-    if is_opus && !credentials.supports_opus() {
+    if !group_matches(&credentials.groups, group) {
         return false;
     }
-
-    group_matches(&credentials.groups, group)
+    match support {
+        CachedModelSupport::Confirmed => true,
+        CachedModelSupport::Unsupported => false,
+        CachedModelSupport::Unknown => {
+            let is_opus = model
+                .map(|m| m.to_ascii_lowercase().contains("opus"))
+                .unwrap_or(false);
+            !is_opus || credentials.supports_opus()
+        }
+    }
 }
 
 /// RPM 滑动窗口长度：60 秒。
@@ -1199,6 +1354,18 @@ fn is_rpm_exceeded(entry: &CredentialEntry, now: Instant) -> bool {
         return false; // 不限速
     }
     rpm_window_count(entry, now) >= limit
+}
+
+/// 规范化自定义封禁关键词：去首尾空白、转小写、丢弃空串和重复项。
+fn normalize_ban_keywords(keywords: &[String]) -> Vec<String> {
+    let mut normalized: Vec<String> = Vec::new();
+    for keyword in keywords {
+        let keyword = keyword.trim().to_ascii_lowercase();
+        if !keyword.is_empty() && !normalized.contains(&keyword) {
+            normalized.push(keyword);
+        }
+    }
+    normalized
 }
 
 fn cooldown_remaining_ms(until: Option<Instant>, now: Instant) -> Option<u64> {
@@ -1271,6 +1438,11 @@ impl MultiTokenManager {
                     rate_limited_until: None,
                     in_flight: 0,
                     recent_requests: VecDeque::new(),
+                    account_throttle_hits: 0,
+                    account_throttle_window_start: None,
+                    self_heal_consecutive_rounds: 0,
+                    self_heal_total_count: 0,
+                    last_self_heal_at: None,
                 }
             })
             .collect();
@@ -1319,9 +1491,17 @@ impl MultiTokenManager {
         let proxy_balancing_mode = config.proxy_balancing_mode.clone();
         let throttle_failover = config.account_throttle_failover;
         let throttle_cooldown_secs = config.account_throttle_cooldown_secs;
+        let throttle_min_hits = config.account_throttle_min_hits;
+        let throttle_retry_delay_ms = config.account_throttle_retry_delay_ms;
+        let throttle_hit_window_secs = config.account_throttle_hit_window_secs;
+        let suspended_ban_keywords = normalize_ban_keywords(&config.suspended_ban_keywords);
         let quota_reset_recovery_enabled = config.quota_reset_recovery_enabled;
         let retry_mode = config.retry_mode;
         let retry_policy = config.retry_policy.clone();
+        let session_affinity = SessionAffinity::new(
+            config.session_affinity_enabled,
+            config.session_affinity_ttl_secs,
+        );
         let manager = Self {
             config,
             proxy: Mutex::new(proxy),
@@ -1336,11 +1516,17 @@ impl MultiTokenManager {
             proxy_balancing_mode: Mutex::new(proxy_balancing_mode),
             account_throttle_failover: AtomicBool::new(throttle_failover),
             account_throttle_cooldown_secs: AtomicU64::new(throttle_cooldown_secs),
+            account_throttle_min_hits: AtomicU32::new(throttle_min_hits),
+            account_throttle_retry_delay_ms: AtomicU64::new(throttle_retry_delay_ms),
+            account_throttle_hit_window_secs: AtomicU64::new(throttle_hit_window_secs),
+            suspended_ban_keywords,
             quota_reset_recovery_enabled: AtomicBool::new(quota_reset_recovery_enabled),
             retry_mode: Mutex::new(retry_mode),
             retry_policy: Mutex::new(retry_policy),
             last_stats_save_at: Mutex::new(None),
             stats_dirty: AtomicBool::new(false),
+            session_affinity,
+            model_cache: Mutex::new(ModelCache::default()),
         };
 
         // 单凭据格式自动迁移：升级为数组格式，确保 token rotation 能写盘
@@ -1491,7 +1677,7 @@ impl MultiTokenManager {
                     return false;
                 }
                 // 模型/分组隔离：请求模型必须由该账号支持，且账号必须匹配请求分组
-                if !credential_matches_request(&e.credentials, model, group) {
+                if !self.entry_matches_request(e, model, group) {
                     return false;
                 }
                 // RPM 滑动窗口：本账号最近 60s 请求数已达上限，跳过（与 throttled 同范式）
@@ -1549,9 +1735,212 @@ impl MultiTokenManager {
                 && !e.disabled
                 && !e.throttled_until.map(|t| t > now).unwrap_or(false)
                 && !e.rate_limited_until.map(|t| t > now).unwrap_or(false)
-                && credential_matches_request(&e.credentials, model, group)
+                && self.entry_matches_request(e, model, group)
                 && !is_rpm_exceeded(e, now)
         })
+    }
+
+    /// 凭据能否服务该请求（分组 + 模型缓存 + 订阅等级回退）。
+    ///
+    /// 调用方可能持有 `entries` 锁；本方法只额外获取 `model_cache` 锁。
+    /// 锁顺序固定为 entries → model_cache，`model_cache` 持有期间不得再取 `entries`。
+    fn entry_matches_request(
+        &self,
+        entry: &CredentialEntry,
+        model: Option<&str>,
+        group: Option<&str>,
+    ) -> bool {
+        let support = self.cached_model_support(entry.id, model);
+        credential_matches_request(&entry.credentials, support, model, group)
+    }
+
+    /// 查询逐凭据模型缓存对请求模型的判定
+    pub fn cached_model_support(&self, id: u64, model: Option<&str>) -> CachedModelSupport {
+        self.model_cache.lock().support(id, model)
+    }
+
+    /// 把一次成功的 `ListAvailableModels` 结果写入模型缓存。
+    ///
+    /// 凭据已被删除时不写入，避免并发删除后残留条目。
+    fn store_model_cache(&self, id: u64, response: &ListAvailableModelsResponse) {
+        if !self.credential_exists(id) {
+            return;
+        }
+        let models: HashSet<String> = response
+            .models
+            .iter()
+            .map(|m| m.model_id.trim().to_ascii_lowercase())
+            .filter(|m| !m.is_empty())
+            .collect();
+        if models.is_empty() {
+            // 空列表多半是上游异常，保留旧缓存，不据此把凭据标为全部不支持
+            return;
+        }
+        self.model_cache.lock().insert(id, models);
+    }
+
+    /// 模型缓存是否需要刷新（缺失或超过 TTL）
+    fn model_cache_stale(&self, id: u64) -> bool {
+        let ttl = StdDuration::from_secs(self.config.model_cache_ttl_secs.max(60));
+        self.model_cache
+            .lock()
+            .entries
+            .get(&id)
+            .map(|e| e.refreshed_at.elapsed() >= ttl)
+            .unwrap_or(true)
+    }
+
+    /// 拉取单个凭据的模型列表写入缓存（带超时）。失败时保留旧缓存。
+    async fn refresh_model_cache_for(&self, id: u64) -> anyhow::Result<usize> {
+        let response =
+            tokio::time::timeout(MODEL_CACHE_FETCH_TIMEOUT, self.get_available_models_for(id))
+                .await
+                .map_err(|_| anyhow::anyhow!("凭据 #{} 拉取模型列表超时", id))??;
+        Ok(response.models.len())
+    }
+
+    /// 刷新所有启用凭据中缓存缺失或过期的模型列表，并发受限。
+    pub async fn refresh_stale_model_caches(&self) {
+        use futures::StreamExt;
+
+        let ids: Vec<u64> = self
+            .entries
+            .lock()
+            .iter()
+            .filter(|e| !e.disabled)
+            .map(|e| e.id)
+            .collect();
+        let stale: Vec<u64> = ids
+            .into_iter()
+            .filter(|id| self.model_cache_stale(*id))
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        let results: Vec<(u64, anyhow::Result<usize>)> = futures::stream::iter(stale)
+            .map(|id| async move { (id, self.refresh_model_cache_for(id).await) })
+            .buffer_unordered(MODEL_CACHE_REFRESH_CONCURRENCY)
+            .collect()
+            .await;
+        for (id, result) in results {
+            match result {
+                Ok(count) => tracing::debug!(credential_id = id, models = count, "模型缓存已刷新"),
+                Err(e) => tracing::warn!(
+                    credential_id = id,
+                    error = %e,
+                    "模型缓存刷新失败，暂按订阅等级判断"
+                ),
+            }
+        }
+    }
+
+    /// 启动后台路由维护任务：周期刷新模型缓存、清理过期会话绑定。
+    pub fn start_routing_maintenance(self: &std::sync::Arc<Self>) {
+        let manager = std::sync::Arc::clone(self);
+        tokio::spawn(async move {
+            // 刷新周期取 TTL 的一半，至少 60 秒，保证条目在过期前被续上
+            let period = StdDuration::from_secs((manager.config.model_cache_ttl_secs / 2).max(60));
+            loop {
+                manager.refresh_stale_model_caches().await;
+                manager.session_affinity.evict_expired();
+                tokio::time::sleep(period).await;
+            }
+        });
+    }
+
+    /// 在后台拉取单个凭据的模型列表，不阻塞调用方（新增凭据后调用）。
+    pub fn warm_model_cache_for(self: &std::sync::Arc<Self>, id: u64) {
+        let manager = std::sync::Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(e) = manager.refresh_model_cache_for(id).await {
+                tracing::warn!(
+                    credential_id = id,
+                    error = %e,
+                    "新增凭据模型缓存预热失败，暂按订阅等级判断"
+                );
+            }
+        });
+    }
+
+    #[cfg(test)]
+    fn set_model_cache_for_test(&self, id: u64, models: &[&str]) {
+        let response = ListAvailableModelsResponse {
+            models: models
+                .iter()
+                .map(|m| crate::kiro::model::available_models::UpstreamModel {
+                    model_id: m.to_string(),
+                    model_name: None,
+                    description: None,
+                    token_limits: None,
+                })
+                .collect(),
+        };
+        self.store_model_cache(id, &response);
+    }
+
+    /// 记录「该凭据成功服务了该会话」，供下一轮粘性命中。
+    pub fn bind_session(&self, session: &str, credential_id: u64) {
+        self.session_affinity.bind(session, credential_id);
+    }
+
+    /// 计入一次粘性判定结果（命中率统计）
+    pub fn record_route(&self, route: &RouteDecision) {
+        self.session_affinity.record(route.sticky_outcome);
+    }
+
+    pub fn session_affinity(&self) -> &SessionAffinity {
+        &self.session_affinity
+    }
+
+    /// 粘性候选：会话有绑定且绑定凭据当前可用时返回该凭据，同时给出判定结果。
+    fn sticky_candidate(
+        &self,
+        session: Option<&str>,
+        model: Option<&str>,
+        group: Option<&str>,
+        excluded_ids: &HashSet<u64>,
+    ) -> (Option<(u64, KiroCredentials)>, RouteDecision) {
+        let Some(session) = session.filter(|s| !s.is_empty()) else {
+            return (None, RouteDecision::none());
+        };
+        if !self.session_affinity.is_enabled() {
+            return (None, RouteDecision::none());
+        }
+        let Some(bound_id) = self.session_affinity.lookup(session) else {
+            return (
+                None,
+                RouteDecision {
+                    sticky_outcome: StickyOutcome::MissFirst,
+                    previous_credential_id: None,
+                },
+            );
+        };
+        let entries = self.entries.lock();
+        let now = Instant::now();
+        let pick = entries
+            .iter()
+            .find(|e| e.id == bound_id)
+            .filter(|e| {
+                !excluded_ids.contains(&e.id)
+                    && !e.disabled
+                    && !e.throttled_until.map(|t| t > now).unwrap_or(false)
+                    && !e.rate_limited_until.map(|t| t > now).unwrap_or(false)
+                    && !is_rpm_exceeded(e, now)
+                    && self.entry_matches_request(e, model, group)
+            })
+            .map(|e| (e.id, e.credentials.clone()));
+        let outcome = if pick.is_some() {
+            StickyOutcome::Hit
+        } else {
+            StickyOutcome::MissUnavailable
+        };
+        (
+            pick,
+            RouteDecision {
+                sticky_outcome: outcome,
+                previous_credential_id: Some(bound_id),
+            },
+        )
     }
 
     /// 获取 API 调用上下文
@@ -1579,6 +1968,24 @@ impl MultiTokenManager {
         group: Option<&str>,
         excluded_ids: &HashSet<u64>,
     ) -> anyhow::Result<CallContext> {
+        self.acquire_context_routed(model, group, excluded_ids, None)
+            .await
+            .map(|(ctx, _)| ctx)
+    }
+
+    /// 获取 API 调用上下文，并按会话粘性优先选号。
+    ///
+    /// `session` 为会话标识（conversationId）。绑定凭据仍可用（未禁用、未冷却、RPM 未满、
+    /// 支持该模型、在分组内、不在 `excluded_ids` 中）时直接沿用；否则回落到负载均衡。
+    /// 粘性命中不改写 `current_id`，避免影响不带会话的请求。返回的 [`RouteDecision`]
+    /// 供调用方记录命中率；绑定只应在上游调用成功后通过 [`Self::bind_session`] 写入。
+    pub async fn acquire_context_routed(
+        &self,
+        model: Option<&str>,
+        group: Option<&str>,
+        excluded_ids: &HashSet<u64>,
+        session: Option<&str>,
+    ) -> anyhow::Result<(CallContext, RouteDecision)> {
         // 预算按「当前可用」凭据数（排除 disabled/throttled）计算并封顶：
         // 用 total（含禁用/冷却）会在删除/禁用凭据后仍按历史峰值膨胀，叠加无效重试与
         // token 刷新往返，导致首字延迟阶梯性增长。total 仅保留用于错误信息展示。
@@ -1588,6 +1995,7 @@ impl MultiTokenManager {
             .min(MAX_ACQUIRE_ATTEMPTS)
             .max(1);
         let mut attempt_count = 0;
+        let mut route;
 
         loop {
             if attempt_count >= max_attempts {
@@ -1598,7 +2006,12 @@ impl MultiTokenManager {
                 );
             }
 
-            let (id, credentials) = {
+            let (sticky_pick, decision) = self.sticky_candidate(session, model, group, excluded_ids);
+            route = decision;
+
+            let (id, credentials) = if let Some(pick) = sticky_pick {
+                pick
+            } else {
                 // priority 模式固定 current_id；balanced / least_conn 每次重新选择
                 let re_select_each_request = self.load_balancing_mode.lock().as_str() != "priority";
 
@@ -1619,7 +2032,7 @@ impl MultiTokenManager {
                                 && !e.throttled_until.map(|t| t > now).unwrap_or(false)
                                 && !e.rate_limited_until.map(|t| t > now).unwrap_or(false)
                                 && !is_rpm_exceeded(e, now)
-                                && credential_matches_request(&e.credentials, model, group)
+                                && self.entry_matches_request(e, model, group)
                         })
                         .map(|e| (e.id, e.credentials.clone()))
                 };
@@ -1631,26 +2044,9 @@ impl MultiTokenManager {
                     let mut best =
                         self.select_next_credential_excluding(model, group, excluded_ids);
 
-                    // 没有可用凭据：如果是"自动禁用导致全灭"，做一次类似重启的自愈
-                    if best.is_none() {
-                        let mut entries = self.entries.lock();
-                        if entries.iter().any(|e| {
-                            e.disabled && e.disabled_reason == Some(DisabledReason::TooManyFailures)
-                        }) {
-                            tracing::warn!(
-                                "所有凭据均已被自动禁用，执行自愈：重置失败计数并重新启用（等价于重启）"
-                            );
-                            for e in entries.iter_mut() {
-                                if e.disabled_reason == Some(DisabledReason::TooManyFailures) {
-                                    e.disabled = false;
-                                    e.disabled_reason = None;
-                                    e.failure_count = 0;
-                                }
-                            }
-                            drop(entries);
-                            best =
-                                self.select_next_credential_excluding(model, group, excluded_ids);
-                        }
+                    // 当前请求作用域没有可用凭据：受控自愈（开关、最小间隔、连续轮数上限）
+                    if best.is_none() && self.try_self_heal(model, group) {
+                        best = self.select_next_credential_excluding(model, group, excluded_ids);
                     }
 
                     if let Some((new_id, new_creds)) = best {
@@ -1675,7 +2071,7 @@ impl MultiTokenManager {
                     // 仅在最终把凭据交给调用方时 +1（least_conn 在途计数）。
                     // 上面 token 重载的 continue 不会到达这里，故不会误增。
                     self.inc_in_flight(ctx.id);
-                    return Ok(ctx);
+                    return Ok((ctx, route));
                 }
                 Err(e) => {
                     let Some(has_available) = self.handle_token_refresh_error(id, e)? else {
@@ -2203,6 +2599,9 @@ impl MultiTokenManager {
                 // 成功 = 风控已解除，提前结束冷却
                 entry.throttled_until = None;
                 entry.rate_limited_until = None;
+                entry.account_throttle_hits = 0;
+                entry.account_throttle_window_start = None;
+                entry.clear_self_heal_streak();
                 tracing::debug!(
                     "凭据 #{} API 调用成功（累计 {} 次）",
                     id,
@@ -2564,9 +2963,12 @@ impl MultiTokenManager {
                             DisabledReason::QuotaExceeded => "QuotaExceeded",
                             DisabledReason::InvalidRefreshToken => "InvalidRefreshToken",
                             DisabledReason::InvalidConfig => "InvalidConfig",
+                            DisabledReason::Suspended => "Suspended",
                         }
                         .to_string()
                     }),
+                    self_heal_consecutive_rounds: e.self_heal_consecutive_rounds,
+                    self_heal_total_count: e.self_heal_total_count,
                     throttled_remaining_secs: e
                         .throttled_until
                         .and_then(|t| t.checked_duration_since(now))
@@ -2600,6 +3002,9 @@ impl MultiTokenManager {
                 entry.disabled_reason = None;
                 entry.throttled_until = None;
                 entry.rate_limited_until = None;
+                entry.account_throttle_hits = 0;
+                entry.account_throttle_window_start = None;
+                entry.clear_self_heal_streak();
             } else {
                 entry.disabled_reason = Some(DisabledReason::Manual);
             }
@@ -2607,6 +3012,175 @@ impl MultiTokenManager {
         // 持久化更改
         self.persist_credentials()?;
         Ok(())
+    }
+
+    /// 记录一次账号级 429 命中，返回 `(窗口内命中次数, 是否应进入冷却)`。
+    ///
+    /// - `min_hits <= 1`：首次命中即冷却（与旧行为一致）。
+    /// - 窗口过期后从 1 重新计数；达到 `min_hits` 时清零并返回 `true`。
+    /// - 返回 `false` 时调用方应退避后在原凭据上重试；返回 `true` 时再调用
+    ///   [`Self::report_account_throttled_for_request`]。
+    pub fn record_account_throttle_hit(&self, id: u64) -> (u32, bool) {
+        let min_hits = self.get_account_throttle_min_hits();
+        if min_hits <= 1 {
+            return (1, true);
+        }
+        let window = StdDuration::from_secs(self.get_account_throttle_hit_window_secs().max(1));
+        let now = Instant::now();
+        let mut entries = self.entries.lock();
+        let Some(entry) = entries.iter_mut().find(|e| e.id == id) else {
+            return (1, true);
+        };
+        let expired = entry
+            .account_throttle_window_start
+            .map(|start| now.saturating_duration_since(start) > window)
+            .unwrap_or(true);
+        if expired {
+            entry.account_throttle_hits = 0;
+            entry.account_throttle_window_start = Some(now);
+        }
+        entry.account_throttle_hits = entry.account_throttle_hits.saturating_add(1);
+        let hits = entry.account_throttle_hits;
+        if hits >= min_hits {
+            entry.account_throttle_hits = 0;
+            entry.account_throttle_window_start = None;
+            (hits, true)
+        } else {
+            (hits, false)
+        }
+    }
+
+    /// 报告凭据被上游封禁（suspended）。
+    ///
+    /// 立即以 `Suspended` 原因禁用并持久化。封禁不会自动解除，自愈只会让它立刻再次
+    /// 403，所以不参与自愈；误判可在 Admin 中手动启用。返回当前请求作用域内是否还有
+    /// 可用凭据。
+    pub fn report_suspended(&self, id: u64, model: Option<&str>, group: Option<&str>) -> bool {
+        let changed = {
+            let mut entries = self.entries.lock();
+            let mut current_id = self.current_id.lock();
+            let mut changed = false;
+            if let Some(entry) = entries.iter_mut().find(|e| e.id == id)
+                && entry.disabled_reason != Some(DisabledReason::Suspended)
+            {
+                entry.disabled = true;
+                entry.disabled_reason = Some(DisabledReason::Suspended);
+                entry.last_used_at = Some(Utc::now().to_rfc3339());
+                entry.failure_count = MAX_FAILURES_PER_CREDENTIAL;
+                entry.total_failure_count += 1;
+                entry.account_throttle_hits = 0;
+                entry.account_throttle_window_start = None;
+                entry.clear_self_heal_streak();
+                changed = true;
+                tracing::error!(
+                    "凭据 #{} 被上游封禁（suspended），已禁用且不参与自愈，请核实后在管理面板手动启用",
+                    id
+                );
+            }
+            if changed
+                && *current_id == id
+                && let Some(next) = entries
+                    .iter()
+                    .filter(|e| !e.disabled)
+                    .min_by_key(|e| e.credentials.priority)
+            {
+                *current_id = next.id;
+            }
+            changed
+        };
+        if changed {
+            if let Err(error) = self.persist_credentials() {
+                tracing::warn!("凭据 #{} 封禁状态持久化失败: {}", id, error);
+            }
+            self.save_stats_debounced();
+        }
+        self.has_available_excluding(model, group, &HashSet::new())
+    }
+
+    /// 是否启用封禁识别。
+    pub fn suspended_detection_enabled(&self) -> bool {
+        self.config.suspended_detection_enabled
+    }
+
+    /// 响应体是否命中自定义封禁关键词（大小写不敏感）。
+    pub fn matches_suspended_ban_keywords(&self, body: &str) -> bool {
+        if self.suspended_ban_keywords.is_empty() {
+            return false;
+        }
+        let lower = body.to_ascii_lowercase();
+        self.suspended_ban_keywords
+            .iter()
+            .any(|keyword| lower.contains(keyword))
+    }
+
+    /// 受控自愈：当前请求作用域没有可用凭据时，恢复该作用域内因连续失败
+    /// （`TooManyFailures`）被禁用的凭据。
+    ///
+    /// 约束：
+    /// - `selfHealEnabled = false` 时不自愈；
+    /// - 同一凭据两次自愈间隔不少于 `selfHealMinIntervalSecs`；
+    /// - 自愈后仍无成功调用的连续轮数达到 `selfHealMaxConsecutiveRounds`（> 0）时保持禁用；
+    /// - 只恢复匹配当前 model/group 的凭据；手动禁用、额度用尽、封禁等其它原因不受影响。
+    ///
+    /// 返回本次是否恢复了至少一个凭据。
+    fn try_self_heal(&self, model: Option<&str>, group: Option<&str>) -> bool {
+        if !self.config.self_heal_enabled {
+            tracing::debug!("当前请求没有可用凭据，但自愈已关闭");
+            return false;
+        }
+        let max_rounds = self.config.self_heal_max_consecutive_rounds;
+        let min_interval = StdDuration::from_secs(self.config.self_heal_min_interval_secs);
+        let now = Instant::now();
+        let mut recovered = Vec::new();
+        let mut blocked = Vec::new();
+        {
+            let mut entries = self.entries.lock();
+            for entry in entries.iter_mut() {
+                if !entry.disabled
+                    || entry.disabled_reason != Some(DisabledReason::TooManyFailures)
+                    || !self.entry_matches_request(entry, model, group)
+                {
+                    continue;
+                }
+                if max_rounds > 0 && entry.self_heal_consecutive_rounds >= max_rounds {
+                    blocked.push((entry.id, entry.self_heal_consecutive_rounds));
+                    continue;
+                }
+                if entry
+                    .last_self_heal_at
+                    .is_some_and(|last| now.saturating_duration_since(last) < min_interval)
+                {
+                    continue;
+                }
+                entry.self_heal_consecutive_rounds =
+                    entry.self_heal_consecutive_rounds.saturating_add(1);
+                entry.self_heal_total_count = entry.self_heal_total_count.saturating_add(1);
+                entry.last_self_heal_at = Some(now);
+                entry.disabled = false;
+                entry.disabled_reason = None;
+                entry.failure_count = 0;
+                recovered.push((entry.id, entry.self_heal_consecutive_rounds));
+            }
+        }
+
+        for (id, rounds) in blocked {
+            tracing::error!(
+                "凭据 #{} 已连续自愈 {} 轮仍无成功调用（上限 {}），保持禁用，等待人工处理",
+                id,
+                rounds,
+                max_rounds
+            );
+        }
+        if recovered.is_empty() {
+            return false;
+        }
+        tracing::warn!(
+            model = model.unwrap_or("<none>"),
+            group = group.unwrap_or("<all>"),
+            recovered = ?recovered,
+            "当前请求作用域无可用凭据，执行受控自愈"
+        );
+        true
     }
 
     /// 标记凭据进入临时冷却期（账号级 429 风控触发）
@@ -2654,7 +3228,7 @@ impl MultiTokenManager {
                             .rate_limited_until
                             .map(|t| t > throttled_now)
                             .unwrap_or(false)
-                        && credential_matches_request(&e.credentials, model, group)
+                        && self.entry_matches_request(e, model, group)
                 })
                 .count()
         }
@@ -3123,7 +3697,7 @@ impl MultiTokenManager {
 
     /// 获取指定凭据当前可用的模型列表（Admin API）
     ///
-    /// 按需实时查询上游 `ListAvailableModels`，不做缓存。
+    /// 实时查询上游 `ListAvailableModels`，成功结果同时写入逐凭据模型缓存。
     pub async fn get_available_models_for(
         &self,
         id: u64,
@@ -3131,7 +3705,12 @@ impl MultiTokenManager {
         let (token, credentials) = self.prepare_request_token(id).await?;
         let global_proxy = self.proxy.lock().clone();
         let effective_proxy = credentials.effective_proxy(global_proxy.as_ref());
-        get_available_models(&credentials, &self.config, &token, effective_proxy.as_ref()).await
+        let response =
+            get_available_models(&credentials, &self.config, &token, effective_proxy.as_ref())
+                .await?;
+        // 顺带写入逐凭据模型缓存，供模型感知路由使用
+        self.store_model_cache(id, &response);
+        Ok(response)
     }
 
     /// 设置用户偏好（开启/关闭超额）— Admin API
@@ -3420,6 +3999,11 @@ impl MultiTokenManager {
                 rate_limited_until: None,
                 in_flight: 0,
                 recent_requests: VecDeque::new(),
+                account_throttle_hits: 0,
+                account_throttle_window_start: None,
+                self_heal_consecutive_rounds: 0,
+                self_heal_total_count: 0,
+                last_self_heal_at: None,
             });
         }
 
@@ -3604,6 +4188,7 @@ impl MultiTokenManager {
 
             was_current
         };
+        self.model_cache.lock().remove(id);
 
         // 如果删除的是当前凭据，切换到优先级最高的可用凭据
         if was_current {
@@ -3987,57 +4572,104 @@ impl MultiTokenManager {
         self.account_throttle_cooldown_secs.load(Ordering::Relaxed)
     }
 
-    /// 设置账号级风控故障转移配置（Admin API）
+    /// 账号级 429 冷却前需要的命中次数（Admin API）
+    pub fn get_account_throttle_min_hits(&self) -> u32 {
+        self.account_throttle_min_hits.load(Ordering::Relaxed)
+    }
+
+    /// 账号级 429 未达阈值时的原号退避毫秒数（Admin API）
+    pub fn get_account_throttle_retry_delay_ms(&self) -> u64 {
+        self.account_throttle_retry_delay_ms.load(Ordering::Relaxed)
+    }
+
+    /// 账号级 429 命中计数窗口秒数（Admin API）
+    pub fn get_account_throttle_hit_window_secs(&self) -> u64 {
+        self.account_throttle_hit_window_secs.load(Ordering::Relaxed)
+    }
+
+    /// 非账号级 429 是否在网关内重试。
+    pub fn model_api_429_retry_enabled(&self) -> bool {
+        self.config.model_api_429_retry_enabled
+    }
+
+    /// 设置账号级风控配置（Admin API）
     ///
-    /// 任一参数传 `None` 表示不修改该字段。
-    pub fn set_account_throttle_config(
-        &self,
-        failover: Option<bool>,
-        cooldown_secs: Option<u64>,
-    ) -> anyhow::Result<()> {
-        if let Some(secs) = cooldown_secs {
-            // 限定一个合理范围：1 秒到 24 小时
-            if !(1..=86_400).contains(&secs) {
-                anyhow::bail!("冷却时长必须在 1..=86400 秒内: {}", secs);
-            }
+    /// 任一字段为 `None` 表示不修改。写盘失败时回滚内存值。
+    pub fn set_account_throttle_config(&self, update: AccountThrottleUpdate) -> anyhow::Result<()> {
+        if let Some(secs) = update.cooldown_secs
+            && !(1..=86_400).contains(&secs)
+        {
+            anyhow::bail!("冷却时长必须在 1..=86400 秒内: {}", secs);
+        }
+        if let Some(hits) = update.min_hits
+            && !(1..=100).contains(&hits)
+        {
+            anyhow::bail!("命中阈值必须在 1..=100 内: {}", hits);
+        }
+        if let Some(ms) = update.retry_delay_ms
+            && ms > 60_000
+        {
+            anyhow::bail!("退避时长必须在 0..=60000 毫秒内: {}", ms);
+        }
+        if let Some(secs) = update.hit_window_secs
+            && !(1..=3_600).contains(&secs)
+        {
+            anyhow::bail!("命中窗口必须在 1..=3600 秒内: {}", secs);
         }
 
-        let prev_failover = self.get_account_throttle_failover();
-        let prev_cooldown = self.get_account_throttle_cooldown_secs();
-        let new_failover = failover.unwrap_or(prev_failover);
-        let new_cooldown = cooldown_secs.unwrap_or(prev_cooldown);
-
-        if new_failover == prev_failover && new_cooldown == prev_cooldown {
+        let prev = self.account_throttle_settings();
+        let next = AccountThrottleSettings {
+            failover: update.failover.unwrap_or(prev.failover),
+            cooldown_secs: update.cooldown_secs.unwrap_or(prev.cooldown_secs),
+            min_hits: update.min_hits.unwrap_or(prev.min_hits),
+            retry_delay_ms: update.retry_delay_ms.unwrap_or(prev.retry_delay_ms),
+            hit_window_secs: update.hit_window_secs.unwrap_or(prev.hit_window_secs),
+        };
+        if next == prev {
             return Ok(());
         }
 
-        self.account_throttle_failover
-            .store(new_failover, Ordering::Relaxed);
-        self.account_throttle_cooldown_secs
-            .store(new_cooldown, Ordering::Relaxed);
-
-        if let Err(err) = self.persist_account_throttle_config(new_failover, new_cooldown) {
-            // 回滚内存值
-            self.account_throttle_failover
-                .store(prev_failover, Ordering::Relaxed);
-            self.account_throttle_cooldown_secs
-                .store(prev_cooldown, Ordering::Relaxed);
+        self.store_account_throttle_settings(next);
+        if let Err(err) = self.persist_account_throttle_config(next) {
+            self.store_account_throttle_settings(prev);
             return Err(err);
         }
 
         tracing::info!(
-            "账号级风控配置已更新: failover={}, cooldown_secs={}",
-            new_failover,
-            new_cooldown
+            "账号级风控配置已更新: failover={}, cooldown_secs={}, min_hits={}, retry_delay_ms={}, hit_window_secs={}",
+            next.failover,
+            next.cooldown_secs,
+            next.min_hits,
+            next.retry_delay_ms,
+            next.hit_window_secs
         );
         Ok(())
     }
 
-    fn persist_account_throttle_config(
-        &self,
-        failover: bool,
-        cooldown_secs: u64,
-    ) -> anyhow::Result<()> {
+    fn account_throttle_settings(&self) -> AccountThrottleSettings {
+        AccountThrottleSettings {
+            failover: self.get_account_throttle_failover(),
+            cooldown_secs: self.get_account_throttle_cooldown_secs(),
+            min_hits: self.get_account_throttle_min_hits(),
+            retry_delay_ms: self.get_account_throttle_retry_delay_ms(),
+            hit_window_secs: self.get_account_throttle_hit_window_secs(),
+        }
+    }
+
+    fn store_account_throttle_settings(&self, settings: AccountThrottleSettings) {
+        self.account_throttle_failover
+            .store(settings.failover, Ordering::Relaxed);
+        self.account_throttle_cooldown_secs
+            .store(settings.cooldown_secs, Ordering::Relaxed);
+        self.account_throttle_min_hits
+            .store(settings.min_hits, Ordering::Relaxed);
+        self.account_throttle_retry_delay_ms
+            .store(settings.retry_delay_ms, Ordering::Relaxed);
+        self.account_throttle_hit_window_secs
+            .store(settings.hit_window_secs, Ordering::Relaxed);
+    }
+
+    fn persist_account_throttle_config(&self, settings: AccountThrottleSettings) -> anyhow::Result<()> {
         use anyhow::Context;
 
         let config_path = match self.config.config_path() {
@@ -4050,12 +4682,63 @@ impl MultiTokenManager {
 
         let mut config = Config::load(&config_path)
             .with_context(|| format!("重新加载配置失败: {}", config_path.display()))?;
-        config.account_throttle_failover = failover;
-        config.account_throttle_cooldown_secs = cooldown_secs;
+        config.account_throttle_failover = settings.failover;
+        config.account_throttle_cooldown_secs = settings.cooldown_secs;
+        config.account_throttle_min_hits = settings.min_hits;
+        config.account_throttle_retry_delay_ms = settings.retry_delay_ms;
+        config.account_throttle_hit_window_secs = settings.hit_window_secs;
         config
             .save()
             .with_context(|| format!("持久化账号级风控配置失败: {}", config_path.display()))?;
 
+        Ok(())
+    }
+
+    /// 更新会话粘性路由配置并持久化到 config.json（Admin API）。
+    ///
+    /// `None` 表示不修改；TTL 范围 60..=86400。持久化失败时回滚内存值。
+    pub fn set_session_affinity_config(
+        &self,
+        enabled: Option<bool>,
+        ttl_secs: Option<u64>,
+    ) -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        if let Some(ttl) = ttl_secs
+            && !(60..=86400).contains(&ttl)
+        {
+            anyhow::bail!("ttlSecs 必须在 60..=86400 之间");
+        }
+        let prev_enabled = self.session_affinity.is_enabled();
+        let prev_ttl = self.session_affinity.ttl_secs();
+        let new_enabled = enabled.unwrap_or(prev_enabled);
+        let new_ttl = ttl_secs.unwrap_or(prev_ttl);
+        self.session_affinity.set_enabled(new_enabled);
+        self.session_affinity.set_ttl_secs(new_ttl);
+
+        let persist = || -> anyhow::Result<()> {
+            let Some(config_path) = self.config.config_path() else {
+                tracing::warn!("配置文件路径未知，会话粘性配置仅在当前进程生效");
+                return Ok(());
+            };
+            let mut config = Config::load(config_path)
+                .with_context(|| format!("重新加载配置失败: {}", config_path.display()))?;
+            config.session_affinity_enabled = new_enabled;
+            config.session_affinity_ttl_secs = new_ttl;
+            config
+                .save()
+                .with_context(|| format!("持久化会话粘性配置失败: {}", config_path.display()))
+        };
+        if let Err(err) = persist() {
+            self.session_affinity.set_enabled(prev_enabled);
+            self.session_affinity.set_ttl_secs(prev_ttl);
+            return Err(err);
+        }
+        tracing::info!(
+            "会话粘性配置已更新: enabled={}, ttl_secs={}",
+            new_enabled,
+            new_ttl
+        );
         Ok(())
     }
 
@@ -6021,5 +6704,304 @@ mod tests {
 
         // 但 g2 仍可用
         assert!(manager.acquire_context(None, Some("g2")).await.is_ok());
+    }
+
+    fn api_key_credential(id: u64) -> KiroCredentials {
+        KiroCredentials {
+            id: Some(id),
+            kiro_api_key: Some(format!("ksk_test_{id}")),
+            ..KiroCredentials::default()
+        }
+    }
+
+    fn manager_with_config(config: serde_json::Value, ids: &[u64]) -> MultiTokenManager {
+        let config: Config = serde_json::from_value(config).unwrap();
+        let creds = ids.iter().map(|id| api_key_credential(*id)).collect();
+        MultiTokenManager::new(config, creds, None, None, false).unwrap()
+    }
+
+    fn disable_for_failures(manager: &MultiTokenManager, id: u64) {
+        for _ in 0..MAX_FAILURES_PER_CREDENTIAL {
+            manager.report_failure(id);
+        }
+    }
+
+    fn reason_of(manager: &MultiTokenManager, id: u64) -> Option<String> {
+        manager
+            .snapshot()
+            .entries
+            .into_iter()
+            .find(|e| e.id == id)
+            .and_then(|e| e.disabled_reason)
+    }
+
+    #[test]
+    fn account_throttle_hits_cool_only_after_threshold() {
+        let manager = manager_with_config(serde_json::json!({"accountThrottleMinHits": 3}), &[1]);
+        assert_eq!(manager.record_account_throttle_hit(1), (1, false));
+        assert_eq!(manager.record_account_throttle_hit(1), (2, false));
+        assert_eq!(manager.record_account_throttle_hit(1), (3, true));
+        // 进入冷却后计数清零
+        assert_eq!(manager.record_account_throttle_hit(1), (1, false));
+    }
+
+    #[test]
+    fn account_throttle_min_hits_one_cools_immediately() {
+        let manager = manager_with_config(serde_json::json!({}), &[1]);
+        assert_eq!(manager.get_account_throttle_min_hits(), 1);
+        assert_eq!(manager.record_account_throttle_hit(1), (1, true));
+    }
+
+    #[test]
+    fn account_throttle_hits_reset_on_success() {
+        let manager = manager_with_config(serde_json::json!({"accountThrottleMinHits": 2}), &[1]);
+        assert_eq!(manager.record_account_throttle_hit(1), (1, false));
+        manager.report_success(1);
+        assert_eq!(manager.record_account_throttle_hit(1), (1, false));
+    }
+
+    #[tokio::test]
+    async fn self_heal_respects_min_interval_and_success_resets_streak() {
+        let manager = manager_with_config(serde_json::json!({}), &[1]);
+        disable_for_failures(&manager, 1);
+
+        // 第一次：作用域内无可用凭据，自愈恢复
+        let ctx = manager.acquire_context(None, None).await.unwrap();
+        assert_eq!(ctx.id, 1);
+        assert_eq!(manager.snapshot().entries[0].self_heal_consecutive_rounds, 1);
+
+        // 再次失败到禁用：最小间隔内不再自愈
+        disable_for_failures(&manager, 1);
+        assert!(manager.acquire_context(None, None).await.is_err());
+
+        // 手动启用并成功后清零连续轮数
+        manager.set_disabled(1, false).unwrap();
+        manager.report_success(1);
+        assert_eq!(manager.snapshot().entries[0].self_heal_consecutive_rounds, 0);
+        assert_eq!(manager.snapshot().entries[0].self_heal_total_count, 1);
+    }
+
+    #[tokio::test]
+    async fn self_heal_stops_at_max_consecutive_rounds() {
+        let manager = manager_with_config(
+            serde_json::json!({"selfHealMinIntervalSecs": 0, "selfHealMaxConsecutiveRounds": 2}),
+            &[1],
+        );
+        for _ in 0..2 {
+            disable_for_failures(&manager, 1);
+            assert!(manager.acquire_context(None, None).await.is_ok());
+        }
+        disable_for_failures(&manager, 1);
+        assert!(
+            manager.acquire_context(None, None).await.is_err(),
+            "连续自愈达到上限后应保持禁用"
+        );
+        assert_eq!(reason_of(&manager, 1).as_deref(), Some("TooManyFailures"));
+    }
+
+    #[tokio::test]
+    async fn self_heal_can_be_disabled() {
+        let manager = manager_with_config(serde_json::json!({"selfHealEnabled": false}), &[1]);
+        disable_for_failures(&manager, 1);
+        assert!(manager.acquire_context(None, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn self_heal_only_touches_requested_group() {
+        let config: Config = serde_json::from_value(serde_json::json!({})).unwrap();
+        let mut a = api_key_credential(1);
+        a.groups = vec!["g1".to_string()];
+        let mut b = api_key_credential(2);
+        b.groups = vec!["g2".to_string()];
+        let manager = MultiTokenManager::new(config, vec![a, b], None, None, false).unwrap();
+        disable_for_failures(&manager, 1);
+        disable_for_failures(&manager, 2);
+
+        assert_eq!(manager.acquire_context(None, Some("g1")).await.unwrap().id, 1);
+        assert_eq!(reason_of(&manager, 2).as_deref(), Some("TooManyFailures"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn suspended_credentials_never_self_heal_and_persist_reason() {
+        let path = tmp_creds_path("suspended_persist");
+        let cred = api_key_credential(1);
+        std::fs::write(&path, serde_json::to_vec_pretty(&[&cred]).unwrap()).unwrap();
+        let manager = MultiTokenManager::new(
+            Config::default(),
+            vec![cred],
+            None,
+            Some(path.clone()),
+            true,
+        )
+        .unwrap();
+
+        assert!(!manager.report_suspended(1, None, None));
+        assert_eq!(reason_of(&manager, 1).as_deref(), Some("Suspended"));
+        assert!(manager.acquire_context(None, None).await.is_err(), "封禁凭据不应自愈");
+
+        let saved: Vec<KiroCredentials> =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved[0].disabled);
+        assert_eq!(saved[0].disabled_reason.as_deref(), Some("Suspended"));
+
+        let reloaded =
+            MultiTokenManager::new(Config::default(), saved, None, Some(path.clone()), true)
+                .unwrap();
+        assert_eq!(reason_of(&reloaded, 1).as_deref(), Some("Suspended"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn suspended_ban_keywords_are_normalized_and_case_insensitive() {
+        let manager = manager_with_config(
+            serde_json::json!({"suspendedBanKeywords": ["  Account Banned ", "", "account banned"]}),
+            &[1],
+        );
+        assert_eq!(manager.suspended_ban_keywords, vec!["account banned".to_string()]);
+        assert!(manager.matches_suspended_ban_keywords("Your ACCOUNT BANNED today"));
+        assert!(!manager.matches_suspended_ban_keywords("rate limited"));
+        assert!(!manager_with_config(serde_json::json!({}), &[1]).matches_suspended_ban_keywords("anything"));
+    }
+
+    /// priority 模式的管理器：凭据 id 即优先级，便于断言选号结果
+    fn prioritized_manager(config: serde_json::Value, ids: &[u64]) -> MultiTokenManager {
+        let mut config: Config = serde_json::from_value(config).unwrap();
+        config.load_balancing_mode = "priority".to_string();
+        let creds = ids
+            .iter()
+            .map(|id| {
+                let mut c = api_key_credential(*id);
+                c.priority = *id as u32;
+                c
+            })
+            .collect();
+        MultiTokenManager::new(config, creds, None, None, false).unwrap()
+    }
+
+    async fn routed(
+        manager: &MultiTokenManager,
+        model: Option<&str>,
+        session: Option<&str>,
+    ) -> (u64, StickyOutcome, Option<u64>) {
+        let (ctx, route) = manager
+            .acquire_context_routed(model, None, &HashSet::new(), session)
+            .await
+            .unwrap();
+        (ctx.id, route.sticky_outcome, route.previous_credential_id)
+    }
+
+    #[tokio::test]
+    async fn session_affinity_sticks_and_falls_back() {
+        let manager = prioritized_manager(serde_json::json!({}), &[1, 2]);
+
+        // 首轮无绑定：miss_first，按 priority 选 #1
+        assert_eq!(routed(&manager, None, Some("s-A")).await, (1, StickyOutcome::MissFirst, None));
+
+        // 会话被绑定到 #2 后，即便 #1 优先级更高也沿用 #2
+        manager.bind_session("s-A", 2);
+        assert_eq!(routed(&manager, None, Some("s-A")).await, (2, StickyOutcome::Hit, Some(2)));
+        // 不带会话的请求仍按 priority
+        assert_eq!(routed(&manager, None, None).await, (1, StickyOutcome::Off, None));
+        // 粘性命中不改写 current_id
+        assert_eq!(manager.snapshot().current_id, 1);
+
+        // 绑定凭据被禁用：miss_unavailable，回落 #1，previous 报 #2
+        manager.set_disabled(2, true).unwrap();
+        assert_eq!(
+            routed(&manager, None, Some("s-A")).await,
+            (1, StickyOutcome::MissUnavailable, Some(2))
+        );
+
+        // 关闭粘性：off，不读绑定
+        manager.set_disabled(2, false).unwrap();
+        manager.session_affinity().set_enabled(false);
+        assert_eq!(routed(&manager, None, Some("s-A")).await, (1, StickyOutcome::Off, None));
+
+        let stats = manager.session_affinity().stats();
+        assert_eq!((stats.hits, stats.misses), (0, 0), "统计由 provider 通过 record_route 计入");
+    }
+
+    #[tokio::test]
+    async fn session_affinity_respects_excluded_and_rpm() {
+        let manager = prioritized_manager(serde_json::json!({}), &[1, 2]);
+        manager.bind_session("s", 2);
+
+        // 本请求已把 #2 排除（如账号级 429 后切号）：不得粘回 #2
+        let excluded: HashSet<u64> = [2].into_iter().collect();
+        let (ctx, route) = manager
+            .acquire_context_routed(None, None, &excluded, Some("s"))
+            .await
+            .unwrap();
+        assert_eq!(ctx.id, 1);
+        assert_eq!(route.sticky_outcome, StickyOutcome::MissUnavailable);
+
+        // #2 RPM 打满：粘性不可用，回落 #1
+        manager.entries.lock().iter_mut().find(|e| e.id == 2).unwrap().credentials.rpm_limit = 1;
+        manager.record_request(2);
+        assert_eq!(
+            routed(&manager, None, Some("s")).await,
+            (1, StickyOutcome::MissUnavailable, Some(2))
+        );
+    }
+
+    #[test]
+    fn model_cache_support_classification() {
+        let manager = manager_with_config(serde_json::json!({}), &[1, 2, 3]);
+        manager.set_model_cache_for_test(1, &["claude-opus-4.6", "claude-sonnet-4.5"]);
+        manager.set_model_cache_for_test(2, &["claude-sonnet-4.5"]);
+
+        assert_eq!(manager.cached_model_support(1, Some("CLAUDE-OPUS-4.6")), CachedModelSupport::Confirmed);
+        assert_eq!(manager.cached_model_support(2, Some("claude-opus-4.6")), CachedModelSupport::Unsupported);
+        // 无缓存条目
+        assert_eq!(manager.cached_model_support(3, Some("claude-opus-4.6")), CachedModelSupport::Unknown);
+        // 任何凭据的列表都未出现的模型（如 auto）不足以判定
+        assert_eq!(manager.cached_model_support(2, Some("auto")), CachedModelSupport::Unknown);
+        assert_eq!(manager.cached_model_support(1, None), CachedModelSupport::Unknown);
+
+        // 空列表不覆盖旧缓存
+        manager.store_model_cache(2, &ListAvailableModelsResponse { models: vec![] });
+        assert_eq!(manager.cached_model_support(2, Some("claude-sonnet-4.5")), CachedModelSupport::Confirmed);
+
+        // 删除凭据同时清缓存，并重建模型并集
+        manager.delete_credential(1).unwrap();
+        assert_eq!(manager.cached_model_support(2, Some("claude-opus-4.6")), CachedModelSupport::Unknown);
+    }
+
+    #[tokio::test]
+    async fn model_aware_routing_overrides_subscription_heuristic() {
+        let manager = prioritized_manager(serde_json::json!({}), &[1, 2, 3]);
+        {
+            let mut entries = manager.entries.lock();
+            // #1 订阅名含 FREE，但模型列表确认支持 Opus：缓存优先，允许
+            entries[0].credentials.subscription_title = Some("KIRO FREE".to_string());
+            // #3 订阅名含 FREE 且无缓存：回退订阅判断，排除
+            entries[2].credentials.subscription_title = Some("KIRO FREE".to_string());
+        }
+        manager.set_model_cache_for_test(1, &["claude-opus-4.6"]);
+        manager.set_model_cache_for_test(2, &["claude-sonnet-4.5"]);
+
+        let opus = Some("claude-opus-4.6");
+        assert_eq!(routed(&manager, opus, None).await.0, 1);
+
+        // #1 禁用后：#2 缓存确认不支持，#3 FREE 回退排除 → 无可用凭据
+        manager.set_disabled(1, true).unwrap();
+        assert!(!manager.has_available_excluding(opus, None, &HashSet::new()));
+        assert!(manager
+            .acquire_context_routed(opus, None, &HashSet::new(), None)
+            .await
+            .is_err());
+
+        // Sonnet 不受影响：#2 确认支持
+        assert_eq!(routed(&manager, Some("claude-sonnet-4.5"), None).await.0, 2);
+    }
+
+    #[test]
+    fn session_affinity_config_validates_ttl() {
+        let manager = manager_with_config(serde_json::json!({}), &[1]);
+        assert!(manager.set_session_affinity_config(None, Some(10)).is_err());
+        manager.set_session_affinity_config(Some(false), Some(120)).unwrap();
+        let stats = manager.session_affinity().stats();
+        assert!(!stats.enabled);
+        assert_eq!(stats.ttl_secs, 120);
     }
 }

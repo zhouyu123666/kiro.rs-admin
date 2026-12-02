@@ -23,7 +23,7 @@ use super::{
         BatchAddProxyRequest, BatchImportEvent, BatchImportRequest, BatchImportSummary,
         ClientKeyItem, ClientKeysResponse, CompleteSocialLoginRequest, CreateClientKeyRequest,
         CreateClientKeyResponse, CredentialResponseTestRequest, GlobalProxyResponse,
-        ProxyCheckUrlRequest, SetAccountThrottleConfigRequest, SetDisabledRequest,
+        ProxyCheckUrlRequest, SetAccountThrottleConfigRequest, SetDisabledRequest, SetSessionAffinityConfigRequest,
         SetGlobalProxyRequest, SetLoadBalancingModeRequest, SetLogGovernanceConfigRequest,
         SetPriorityRequest, SetProxyBalancingModeRequest, SetQuotaResetRecoveryConfigRequest,
         SetRetryPolicyRequest,
@@ -339,6 +339,7 @@ pub async fn batch_import_credentials(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-cache")
+        .header("x-accel-buffering", "no")
         .header(header::CONNECTION, "keep-alive")
         .body(Body::from_stream(body))
         .unwrap()
@@ -607,6 +608,24 @@ pub async fn set_account_throttle_config(
     Json(payload): Json<SetAccountThrottleConfigRequest>,
 ) -> impl IntoResponse {
     match state.service.set_account_throttle_config(payload) {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
+/// GET /api/admin/config/session-affinity
+/// 获取会话粘性路由配置与命中统计
+pub async fn get_session_affinity_config(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(state.service.get_session_affinity_config())
+}
+
+/// PUT /api/admin/config/session-affinity
+/// 更新会话粘性路由配置
+pub async fn set_session_affinity_config(
+    State(state): State<AdminState>,
+    Json(payload): Json<SetSessionAffinityConfigRequest>,
+) -> impl IntoResponse {
+    match state.service.set_session_affinity_config(payload) {
         Ok(response) => Json(response).into_response(),
         Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
     }

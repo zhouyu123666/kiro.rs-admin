@@ -228,7 +228,7 @@ curl http://127.0.0.1:8990/v1/messages/count_tokens \
 | `GET`  | `/v1/models`                   | 返回本服务声明支持的兼容模型列表                        |
 | `POST` | `/v1/messages`                 | Anthropic Messages API 兼容入口                         |
 | `POST` | `/v1/messages/count_tokens`    | Anthropic count_tokens 兼容入口                         |
-| `POST` | `/cc/v1/messages`              | Claude Code 兼容入口，流式事件顺序针对 Claude Code 调整 |
+| `POST` | `/cc/v1/messages`              | Claude Code 兼容入口，流式实时转发，精确用量在最终 `message_delta` |
 | `POST` | `/cc/v1/messages/count_tokens` | Claude Code 兼容 count_tokens                           |
 
 ### OpenAI 兼容
@@ -303,12 +303,27 @@ Admin API 鉴权同样支持：
 | `apiRegion`                       |            无 | Kiro API 请求用 Region，未配置时回退 `region`                                              |
 | `defaultEndpoint`                 |         `ide` | 凭据未指定 endpoint 时使用的端点                                                           |
 | `tlsBackend`                      |      `rustls` | `rustls` 或 `native-tls`                                                                   |
+| `upstreamConnectTimeoutSecs`      |          `15` | 与上游 API 建立连接的超时秒数，最小按 1 秒处理 |
+| `upstreamReadTimeoutSecs`         |         `120` | 等待上游响应头或下一段数据的最长静默秒数，超时返回 504 |
+| `upstreamTotalTimeoutSecs`        |           `0` | 单次上游请求的总时长上限；`0` 表示不设，仍在输出的长回复不会被切断 |
 | `proxyUrl`                        |            无 | 全局代理，支持 `http://`、`https://`、`socks5://`                                          |
 | `proxyUsername` / `proxyPassword` |            无 | 全局代理认证                                                                               |
 | `loadBalancingMode`               |    `priority` | `priority`、`balanced` 或 `least_conn`                                                     |
 | `proxyBalancingMode`              |      `sticky` | 多代理候选选择策略：`sticky`、`round_robin` 或 `least_load`                                |
-| `accountThrottleFailover`         |        `true` | 账号级 429 suspicious activity 时是否冷却并切换凭据                                        |
+| `accountThrottleFailover`         |        `true` | 账号级 429（`USER_REQUEST_RATE_EXCEEDED` 等 reason 或 suspicious activity 等文案）时是否冷却并切换凭据 |
 | `accountThrottleCooldownSecs`     |        `1800` | 账号级风控冷却秒数                                                                         |
+| `accountThrottleMinHits`          |           `1` | 命中窗口内累计多少次账号级 429 才冷却并切换；未达阈值时原号退避重试 |
+| `accountThrottleRetryDelayMs`     |         `800` | 未达阈值时原号重试前的退避毫秒数 |
+| `accountThrottleHitWindowSecs`    |          `60` | 账号级 429 命中计数窗口秒数 |
+| `modelApi429RetryEnabled`         |        `true` | 非账号级 429（如 `INSUFFICIENT_MODEL_CAPACITY`）是否在网关内重试；关闭后直接返回客户端 |
+| `selfHealEnabled`                 |        `true` | 当前请求无可用凭据时，是否恢复因连续失败禁用的凭据 |
+| `selfHealMinIntervalSecs`         |         `300` | 同一凭据两次自愈的最小间隔秒数 |
+| `selfHealMaxConsecutiveRounds`    |           `5` | 自愈后仍无成功调用的最大连续轮数，`0` 表示不限 |
+| `suspendedDetectionEnabled`       |        `true` | 是否识别上游账号封禁（`TEMPORARILY_SUSPENDED` 或 suspended + locked 文案） |
+| `suspendedBanKeywords`            |          `[]` | 额外的封禁关键词，大小写不敏感 |
+| `sessionAffinityEnabled`          |        `true` | 会话粘性路由：同一 `conversationId` 的后续请求优先沿用上一轮成功的凭据 |
+| `sessionAffinityTtlSecs`          |        `3600` | 会话绑定有效期秒数，下限 60 |
+| `modelCacheTtlSecs`               |        `3600` | 逐凭据模型列表（`ListAvailableModels`）缓存有效期秒数，用于模型感知路由 |
 | `quotaResetRecoveryEnabled`       |       `false` | 月度额度重置后，是否自动恢复因额度用尽（`QuotaExceeded`）而禁用的凭据                      |
 | `retryMode`                       |    `failover` | 普通 429 重试策略：`failover`、`turbo`、`fast`、`balanced`、`steady`、`polite` 或 `custom` |
 | `retryPolicy`                     |            无 | `retryMode=custom` 时使用的普通 429 自定义策略                                             |
@@ -803,7 +818,15 @@ credential.proxyUrl -> config.proxyUrl -> direct
 - 普通 429 默认使用 `retryMode=failover`：先用同一凭据切换 `q` / `runtime` 独立限流端点，备用端点仍失败时再切换其它凭据；不对该凭据施加跨请求冷却，适合多账号池保持吞吐。
 - `turbo` / `fast` / `balanced` / `steady` / `polite` 来自 Kiro-RS-Tool 的策略设计，分别对应从激进到保守的普通 429 冷却、重试次数、退避和是否尊重 `Retry-After`。
 - `custom` 可手动设置普通 429 冷却、每凭据重试次数、退避范围、是否换凭据和是否尊重 `Retry-After`。
-- 账号级 429 风控指上游返回 suspicious activity 一类错误；开启 `accountThrottleFailover` 后会把当前凭据临时冷却并切换账号，冷却状态会在 Admin 凭据管理页展示。
+- 账号级 429 风控指上游返回 `USER_REQUEST_RATE_EXCEEDED`、`CREDIT_CONSUMPTION_RATE_EXCEEDED`、`SERVICE_REQUEST_RATE_EXCEEDED`，或 suspicious activity、5-minute credit limit 一类文案；开启 `accountThrottleFailover` 后会把当前凭据临时冷却并切换账号，冷却状态会在 Admin 凭据管理页展示。`accountThrottleMinHits` 大于 1 时，前几次命中只在原凭据上退避重试。
+- 容量类 429（`INSUFFICIENT_MODEL_CAPACITY`）换号无意义，网关在原凭据上退避重试。上游 5xx 且 reason 为 `MODEL_TEMPORARILY_UNAVAILABLE` 时直接返回 503 `overloaded_error`，附带 `Retry-After`（默认 5 秒）。
+- 上游返回账号封禁时，凭据以 `Suspended` 原因禁用并写回凭据文件，不参与自愈，需要在 Admin 中人工启用。
+- 自愈只恢复因连续失败禁用、且匹配当前模型和分组的凭据，受 `selfHealMinIntervalSecs` 和 `selfHealMaxConsecutiveRounds` 约束；凭据调用成功后连续轮数清零。
+
+调度：
+
+- 会话粘性：会话标识取自 Kiro 请求体的 `conversationState.conversationId`（Anthropic 请求由 `metadata.user_id` 中的 session UUID 生成）。绑定的凭据仍可用（未禁用、未冷却、RPM 未满、支持该模型、在分组内）时直接沿用，否则按负载均衡选号，并在上游成功后重新绑定。粘性命中不改变 priority 模式的当前凭据。绑定表在进程内存中，容量 8192 条。运行时可通过 `GET/PUT /api/admin/config/session-affinity` 查看命中统计、调整开关和 TTL。
+- 模型感知路由：启动后后台为每个启用凭据拉取 `ListAvailableModels` 并按 `modelCacheTtlSecs` 周期刷新，新增凭据会立即预热。选号时凭据列表含请求模型则放行，不含（且其它凭据列表含有）则跳过；缓存缺失或模型未出现在任何列表中时，回退到按订阅名判断（含 FREE 的订阅不支持 Opus）。
 
 故障处理：
 

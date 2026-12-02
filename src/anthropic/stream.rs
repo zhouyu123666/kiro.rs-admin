@@ -1012,7 +1012,7 @@ impl ToolJsonAccumulatorError {
                 name,
                 bytes,
             } => format!(
-                "Upstream ended before completing tool_use {} ({}) JSON input; buffered {} bytes. The tool call was not forwarded to the client.",
+                "Upstream ended before completing tool_use {} ({}) JSON input; received {} bytes. Discard any streamed arguments; the tool call must not be executed.",
                 tool_use_id, name, bytes
             ),
         }
@@ -1030,9 +1030,9 @@ impl std::error::Error for ToolJsonAccumulatorError {}
 /// 工具调用参数（JSON）累积器。
 ///
 /// Kiro 把 tool_use 的 `input` JSON 拆成多个 `toolUseEvent` 分片下发，最后一片
-/// 带 `stop=true`。分片可能切在 JSON 的任意字节位置（甚至 token 中间），因此
-/// **不能**逐片当作 `input_json_delta` 直接转发——必须按 `tool_use_id` 累积，
-/// 只在收到 `stop=true` 时整体解析，成功后一次性发出完整的工具调用。
+/// 带 `stop=true`。按 `tool_use_id` 累积，`stop` 时整体解析校验。
+/// 不需要参数改写的工具由 `StreamContext` 同时把原始分片作为 `input_json_delta`
+/// 转发（上游 v0.9.6 同款）；需要改写的旧兼容工具仍在解析成功后一次性发出。
 #[derive(Debug, Default)]
 pub struct ToolJsonAccumulator {
     /// tool_use_id -> (工具名, 已累积的 JSON 分片)
@@ -1048,7 +1048,7 @@ impl ToolJsonAccumulator {
 
     /// 累积一个 `toolUseEvent` 分片。
     ///
-    /// - 未收到 `stop` 时返回 `Ok(None)`（继续缓冲，不发出任何事件）。
+    /// - 未收到 `stop` 时返回 `Ok(None)`，由调用方决定是否同时转发原始分片。
     /// - 收到 `stop` 时把累积的 JSON 整体解析：成功返回 `Ok(Some(CompletedToolUse))`，
     ///   失败返回 `Err(InvalidJson)`。空参数按 `{}` 处理。
     /// - 工具名按 `tool_name_map` 还原为客户端原始名（短名 → 原名）。
@@ -1369,6 +1369,44 @@ impl SseStateManager {
         None
     }
 
+    /// 异常终止：关闭非 tool_use 的打开块，然后发 Anthropic `error` 事件，
+    /// 不发 `message_delta` / `message_stop`。
+    ///
+    /// 打开中的 tool_use 块故意不发 `content_block_stop`：参数已逐片转发，
+    /// 关闭它会让客户端把半截参数当成完整调用去执行。
+    pub fn generate_error_events(&mut self, error_type: &str, message: &str) -> Vec<SseEvent> {
+        let mut events = Vec::new();
+        let mut open: Vec<i32> = self
+            .active_blocks
+            .iter()
+            .filter(|(_, b)| b.started && !b.stopped && b.block_type != "tool_use")
+            .map(|(index, _)| *index)
+            .collect();
+        open.sort_unstable();
+        for index in open {
+            if let Some(stop) = self.handle_content_block_stop(index) {
+                events.push(stop);
+            }
+        }
+        self.message_delta_sent = true;
+        self.message_ended = true;
+        events.push(SseEvent::new(
+            "error",
+            json!({
+                "type": "error",
+                "error": { "type": error_type, "message": message }
+            }),
+        ));
+        events
+    }
+
+    /// 是否存在已经开始、尚未结束的 tool_use 块（即参数已部分转发给客户端）。
+    fn has_open_tool_use_block(&self) -> bool {
+        self.active_blocks
+            .values()
+            .any(|b| b.started && !b.stopped && b.block_type == "tool_use")
+    }
+
     /// 生成最终事件序列
     pub fn generate_final_events(
         &mut self,
@@ -1446,6 +1484,10 @@ impl SseStateManager {
 pub(crate) const UPSTREAM_EMPTY_COMPLETION_MESSAGE: &str =
     "Upstream completed without producing any response content.";
 
+/// 拒答打断参数已部分转发的工具调用时给客户端的错误信息。
+pub(crate) const TOOL_STREAM_REFUSAL_MESSAGE: &str =
+    "Upstream refusal interrupted an incomplete tool call; discard its streamed arguments.";
+
 /// `metadataEvent` 未携带具体解释时使用的可见拒绝文案。
 pub(crate) const UPSTREAM_REFUSAL_MESSAGE: &str =
     "The upstream model refused to continue this conversation.";
@@ -1493,6 +1535,9 @@ pub struct StreamContext {
     output_aux_tokens: i32,
     /// 工具块索引映射 (tool_id -> block_index)
     pub tool_block_indices: HashMap<String, i32>,
+    /// 逐片转发中的工具参数（block_index -> 已发出的原始 JSON），用于按累计内容估算
+    /// 输出 token，避免分片越多估得越高。
+    tool_input_streamed: HashMap<i32, String>,
     /// 工具名称反向映射（短名称 → 原始名称），用于响应时还原
     pub tool_name_map: HashMap<String, String>,
     /// 本次请求声明的所有工具名（原始 client 名）。`<invoke>` 文本容错的灾难兜底：
@@ -1545,6 +1590,8 @@ pub struct StreamContext {
     /// 工具调用 JSON 错误（非法 / 半截）。一旦置位，收尾时补发 `error` 事件，
     /// 上层据此把本次请求记为 error 而非 success。
     tool_json_error: Option<ToolJsonAccumulatorError>,
+    /// 拒答打断了一个参数已部分转发的工具调用。收尾以 `permission_error` 结束。
+    tool_stream_refused: bool,
     /// 跨 chunk 过滤混入 assistant 文本的字面 `<tool_use>` XML 泄漏。
     tool_use_xml_filter: ToolUseXmlLeakFilter,
     /// 正常 EOF 时是否检测到了“成功但无任何输出”的上游协议错误。
@@ -1589,6 +1636,19 @@ impl StreamContext {
         self.tool_json_error.as_ref().map(|err| err.message())
     }
 
+    /// 拒答打断了参数已部分转发的工具调用时的错误信息；上层据此记 error。
+    pub fn tool_stream_refusal_message(&self) -> Option<&'static str> {
+        self.tool_stream_refused.then_some(TOOL_STREAM_REFUSAL_MESSAGE)
+    }
+
+    /// 异常终止：先按 thinking 规则关闭 thinking 块（补 signature），再由状态机
+    /// 关闭其它非工具块并发出 `error`。
+    pub fn generate_error_events(&mut self, error_type: &str, message: &str) -> Vec<SseEvent> {
+        let mut events = self.close_open_thinking_block();
+        events.extend(self.state_manager.generate_error_events(error_type, message));
+        events
+    }
+
     pub fn commit_cache(&self) {
         if let Some(cache) = &self.cache_meter {
             self.cache_usage.commit(cache);
@@ -1614,6 +1674,7 @@ impl StreamContext {
             output_thinking: String::new(),
             output_aux_tokens: 0,
             tool_block_indices: HashMap::new(),
+            tool_input_streamed: HashMap::new(),
             tool_name_map,
             known_tool_names,
             code_fence_open: false,
@@ -1635,6 +1696,7 @@ impl StreamContext {
             repeat_guard_tripped: false,
             tool_json_accumulator: ToolJsonAccumulator::new(),
             tool_json_error: None,
+            tool_stream_refused: false,
             refusal_explanation: None,
             tool_use_xml_filter: ToolUseXmlLeakFilter::default(),
             empty_completion_error: false,
@@ -2426,27 +2488,31 @@ impl StreamContext {
         )
     }
 
-    /// 统一的工具调用流式发出口：结构化 `toolUseEvent` 与 `<invoke>` 文本捞回都经此发出。
+    /// 一次性发出完整工具调用：需要参数改写的旧兼容工具与 `<invoke>` 文本捞回走这里。
     ///
     /// 块索引按 `completed.id` 复用/分配（结构化按 tool_use_id 复用；invoke 合成用新 id 故新分配），
     /// 依次发 `content_block_start{name, input:{}}` → 单个完整 `input_json_delta` → `content_block_stop`。
     fn emit_completed_tool_use(&mut self, completed: CompletedToolUse) -> Vec<SseEvent> {
-        let mut events = Vec::new();
+        let input = serde_json::to_string(&completed.input).unwrap_or_else(|_| "{}".to_string());
+        let (block_index, mut events) = self.start_tool_use(&completed.id, &completed.name);
+        events.extend(self.emit_tool_input_fragment(block_index, &input));
+        if let Some(stop_event) = self.state_manager.handle_content_block_stop(block_index) {
+            events.push(stop_event);
+        }
+        events
+    }
+
+    /// 打开（或复用）tool_use 块。首次打开时把工具名计入输出 token。
+    fn start_tool_use(&mut self, id: &str, name: &str) -> (i32, Vec<SseEvent>) {
         self.state_manager.set_has_tool_use(true);
-
-        self.output_aux_tokens +=
-            estimate_tokens(&completed.name) + estimate_tokens(&completed.input.to_string());
+        if let Some(&index) = self.tool_block_indices.get(id) {
+            return (index, Vec::new());
+        }
+        let block_index = self.state_manager.next_block_index();
+        self.tool_block_indices.insert(id.to_string(), block_index);
+        self.output_aux_tokens += estimate_tokens(name);
         self.refresh_output_tokens();
-
-        let block_index = if let Some(&idx) = self.tool_block_indices.get(&completed.id) {
-            idx
-        } else {
-            let idx = self.state_manager.next_block_index();
-            self.tool_block_indices.insert(completed.id.clone(), idx);
-            idx
-        };
-
-        events.extend(self.state_manager.handle_content_block_start(
+        let events = self.state_manager.handle_content_block_start(
             block_index,
             "tool_use",
             json!({
@@ -2454,33 +2520,40 @@ impl StreamContext {
                 "index": block_index,
                 "content_block": {
                     "type": "tool_use",
-                    "id": completed.id,
-                    "name": completed.name,
+                    "id": id,
+                    "name": name,
                     "input": {}
                 }
             }),
-        ));
+        );
+        (block_index, events)
+    }
 
-        // 一次性发出完整参数 JSON（来源已保证是合法 JSON）。
-        if let Some(delta_event) = self.state_manager.handle_content_block_delta(
-            block_index,
-            json!({
-                "type": "content_block_delta",
-                "index": block_index,
-                "delta": {
-                    "type": "input_json_delta",
-                    "partial_json": serde_json::to_string(&completed.input).unwrap_or_else(|_| "{}".to_string())
-                }
-            }),
-        ) {
-            events.push(delta_event);
+    /// 发出一片 `input_json_delta`。输出 token 按该块累计内容重算差值。
+    fn emit_tool_input_fragment(&mut self, block_index: i32, fragment: &str) -> Vec<SseEvent> {
+        if fragment.is_empty() {
+            return Vec::new();
         }
-
-        if let Some(stop_event) = self.state_manager.handle_content_block_stop(block_index) {
-            events.push(stop_event);
-        }
-
-        events
+        let streamed = self.tool_input_streamed.entry(block_index).or_default();
+        let previous = estimate_tokens(streamed);
+        streamed.push_str(fragment);
+        let current = estimate_tokens(streamed);
+        self.output_aux_tokens += current - previous;
+        self.refresh_output_tokens();
+        self.state_manager
+            .handle_content_block_delta(
+                block_index,
+                json!({
+                    "type": "content_block_delta",
+                    "index": block_index,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": fragment
+                    }
+                }),
+            )
+            .into_iter()
+            .collect()
     }
 
     /// 处理工具使用事件
@@ -2549,15 +2622,32 @@ impl StreamContext {
             events.extend(self.create_text_delta_events(&buffered));
         }
 
-        // 通过累积器缓冲工具参数 JSON 分片：只有收到 stop=true 且解析成功时才
-        // 发出完整的工具调用；半截 / 非法 JSON 记为错误，交由收尾（generate_final_events）
-        // 统一补发 error 事件，避免把无法解析的参数当成完整调用转发给客户端。
+        // 不需要参数改写的工具逐片转发 `input_json_delta`，同时由累积器校验完整 JSON；
+        // 需要改写的旧兼容工具（claude-code 模式的 Write / Edit / Bash ...）仍等完整后
+        // 一次性发出。半截 / 非法 JSON 记为错误，收尾时不关闭工具块、直接发 error。
+        let pending = self.tool_json_accumulator.buffers.get(&tool_use.tool_use_id);
+        let kiro_name = pending
+            .map(|(name, _)| name.as_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&tool_use.name)
+            .to_string();
+        let stream_input = !kiro_name.is_empty()
+            && !super::converter::tool_input_needs_rewrite(&kiro_name, &self.tool_name_map);
+        let empty_input = pending.is_none_or(|(_, input)| input.trim().is_empty())
+            && tool_use.input.trim().is_empty();
+        // 之前因工具名未到或参数全为空白而暂存、尚未发出的前缀。
+        let held_prefix =
+            if stream_input && !self.tool_block_indices.contains_key(&tool_use.tool_use_id) {
+                pending.map(|(_, input)| input.clone()).unwrap_or_default()
+            } else {
+                String::new()
+            };
+
         let completed = match self
             .tool_json_accumulator
             .push(tool_use, &self.tool_name_map)
         {
-            Ok(Some(completed)) => completed,
-            Ok(None) => return events,
+            Ok(completed) => completed,
             Err(e) => {
                 tracing::error!("{}", e);
                 self.tool_json_error = Some(e);
@@ -2566,8 +2656,27 @@ impl StreamContext {
             }
         };
 
-        // 统一发出（与 <invoke> 文本捞回路径共用同一发出口）。
-        events.extend(self.emit_completed_tool_use(completed));
+        if stream_input && (!empty_input || completed.is_some()) {
+            let client_name = self
+                .tool_name_map
+                .get(&kiro_name)
+                .unwrap_or(&kiro_name)
+                .clone();
+            let (index, start_events) = self.start_tool_use(&tool_use.tool_use_id, &client_name);
+            events.extend(start_events);
+            events.extend(self.emit_tool_input_fragment(index, &held_prefix));
+            events.extend(self.emit_tool_input_fragment(index, &tool_use.input));
+            if completed.is_some() {
+                if empty_input {
+                    events.extend(self.emit_tool_input_fragment(index, "{}"));
+                }
+                if let Some(stop) = self.state_manager.handle_content_block_stop(index) {
+                    events.push(stop);
+                }
+            }
+        } else if let Some(completed) = completed {
+            events.extend(self.emit_completed_tool_use(completed));
+        }
         events
     }
 
@@ -2708,12 +2817,29 @@ impl StreamContext {
             // 拒答可能打断在工具调用中途：丢弃未完成的调用，不当作上游 JSON 错误上报，
             // 否则客户端收到的是可重试的 error 而不是 refusal。
             self.tool_json_error = None;
+            // 参数已经部分转发的调用无法撤回，也不能关闭它让客户端执行：以
+            // permission_error 终止，客户端应丢弃这段参数。
+            if self.state_manager.has_open_tool_use_block() {
+                self.tool_stream_refused = true;
+                events.extend(
+                    self.generate_error_events("permission_error", TOOL_STREAM_REFUSAL_MESSAGE),
+                );
+                return events;
+            }
         } else if self.tool_json_error.is_none()
             && let Err(e) = self.tool_json_accumulator.finish()
         {
             tracing::error!("{}", e);
             self.tool_json_error = Some(e);
             self.state_manager.set_stop_reason("error");
+        }
+
+        // 工具调用 JSON 错误：不发 message_delta / message_stop，也不关闭工具块，
+        // 直接以 error 结束（实时流已返回 200，无法再改状态码）。
+        if let Some(err) = &self.tool_json_error {
+            let (error_type, message) = (err.error_type(), err.message());
+            events.extend(self.generate_error_events(error_type, &message));
+            return events;
         }
 
         // HTTP 200 / 事件流 EOF 不等于模型成功生成了回复。若上游仅发送 usage、
@@ -2752,182 +2878,7 @@ impl StreamContext {
             usage.creation_1h,
         ));
 
-        // 工具调用 JSON 错误：在最终事件之后补一个 Anthropic `error` 事件，明确告知
-        // 客户端本次工具调用因上游半截 / 非法 JSON 未被转发（实时流已返回 200，无法再改状态码）。
-        if let Some(err) = &self.tool_json_error {
-            events.push(SseEvent::new(
-                "error",
-                json!({
-                    "type": "error",
-                    "error": {
-                        "type": err.error_type(),
-                        "message": err.message()
-                    }
-                }),
-            ));
-        }
-
         events
-    }
-}
-
-/// 缓冲流处理上下文 - 用于 /cc/v1/messages 流式请求
-///
-/// 与 `StreamContext` 不同，此上下文会缓冲所有事件直到流结束，
-/// 然后用从 `contextUsageEvent` 计算的正确 `input_tokens` 更正 `message_start` 事件。
-///
-/// 工作流程：
-/// 1. 使用 `StreamContext` 正常处理所有 Kiro 事件
-/// 2. 把生成的 SSE 事件缓存起来（而不是立即发送）
-/// 3. 流结束时，找到 `message_start` 事件并更新其 `input_tokens`
-/// 4. 一次性返回所有事件
-pub struct BufferedStreamContext {
-    /// 内部流处理上下文（复用现有的事件处理逻辑）
-    inner: StreamContext,
-    /// 缓冲的所有事件（包括 message_start、content_block_start 等）
-    event_buffer: Vec<SseEvent>,
-    /// 是否已经生成了初始事件
-    initial_events_generated: bool,
-}
-
-impl BufferedStreamContext {
-    /// 创建缓冲流上下文
-    pub fn new(
-        model: impl Into<String>,
-        estimated_input_tokens: i32,
-        thinking_enabled: bool,
-        tool_name_map: HashMap<String, String>,
-        known_tool_names: std::collections::HashSet<String>,
-    ) -> Self {
-        let inner = StreamContext::new_with_thinking(
-            model,
-            estimated_input_tokens,
-            thinking_enabled,
-            tool_name_map,
-            known_tool_names,
-        );
-        Self {
-            inner,
-            event_buffer: Vec::new(),
-            initial_events_generated: false,
-        }
-    }
-
-    /// 注入由 CacheMeter 计算的缓存覆盖情况（estimate 口径），最终上报时分摊。
-    pub fn set_cache_usage(
-        &mut self,
-        cache_usage: super::cache_metering::CacheUsage,
-        cache_meter: Option<super::cache_metering::SharedCacheMeter>,
-    ) {
-        self.inner.cache_usage = cache_usage;
-        self.inner.cache_meter = cache_meter;
-    }
-
-    /// 处理 Kiro 事件并缓冲结果
-    ///
-    /// 复用 StreamContext 的事件处理逻辑，但把结果缓存而不是立即发送。
-    pub fn process_and_buffer(&mut self, event: &crate::kiro::model::events::Event) {
-        // 首次处理事件时，先生成初始事件（message_start 等）
-        if !self.initial_events_generated {
-            let initial_events = self.inner.generate_initial_events();
-            self.event_buffer.extend(initial_events);
-            self.initial_events_generated = true;
-        }
-
-        // 处理事件并缓冲结果
-        let events = self.inner.process_kiro_event(event);
-        self.event_buffer.extend(events);
-    }
-
-    /// 完成流处理并返回所有事件
-    ///
-    /// 此方法会：
-    /// 1. 生成最终事件（message_delta, message_stop）
-    /// 2. 用正确的 input_tokens 更正 message_start 事件
-    /// 3. 返回所有缓冲的事件
-    pub fn finish_and_get_all_events(&mut self) -> Vec<SseEvent> {
-        self.finish_and_get_all_events_with_empty_policy(true)
-    }
-
-    /// 上游读取中断时的收尾；保留中断这一更准确的根因，不再二次判为空响应。
-    pub fn finish_and_get_all_events_interrupted(&mut self) -> Vec<SseEvent> {
-        self.finish_and_get_all_events_with_empty_policy(false)
-    }
-
-    fn finish_and_get_all_events_with_empty_policy(
-        &mut self,
-        reject_empty_completion: bool,
-    ) -> Vec<SseEvent> {
-        // 如果从未处理过事件，也要生成初始事件
-        if !self.initial_events_generated {
-            let initial_events = self.inner.generate_initial_events();
-            self.event_buffer.extend(initial_events);
-            self.initial_events_generated = true;
-        }
-
-        // 互斥口径分摊：total 真值 − 缓存覆盖 = 未缓存 input（与 inner 收尾一致）。
-        let resolved = self.inner.resolved_cache_usage();
-
-        // 生成最终事件（StreamContext 内部会用同样的优先级与分摊）
-        let final_events = if reject_empty_completion {
-            self.inner.generate_final_events()
-        } else {
-            self.inner.generate_interrupted_final_events()
-        };
-        if self.inner.has_empty_completion_error() {
-            // 缓冲端点尚未发送 message_start；空响应时只返回标准 SSE error，
-            // 避免客户端先进入一条永远没有 content block 的 assistant message。
-            self.event_buffer.clear();
-            self.event_buffer.extend(final_events);
-            return std::mem::take(&mut self.event_buffer);
-        }
-        self.event_buffer.extend(final_events);
-
-        // 更正 message_start 事件中的 input_tokens 与 cache_* 字段
-        for event in &mut self.event_buffer {
-            if event.event == "message_start" {
-                if let Some(message) = event.data.get_mut("message") {
-                    if let Some(usage) = message.get_mut("usage") {
-                        usage["input_tokens"] = serde_json::json!(resolved.input);
-                        usage["cache_creation_input_tokens"] = serde_json::json!(resolved.creation);
-                        usage["cache_read_input_tokens"] = serde_json::json!(resolved.read);
-                        usage["cache_creation"] = serde_json::json!({
-                            "ephemeral_5m_input_tokens": resolved.creation_5m,
-                            "ephemeral_1h_input_tokens": resolved.creation_1h
-                        });
-                    }
-                }
-            }
-        }
-
-        std::mem::take(&mut self.event_buffer)
-    }
-
-    /// 取出最终用量（在 finish_and_get_all_events 之后调用）
-    ///
-    /// 返回顺序：(input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, credits)
-    pub fn final_usage(&self) -> (i32, i32, i32, i32, f64) {
-        let (input, creation, read) = self.inner.resolved_usage();
-        (
-            input,
-            self.inner.output_tokens,
-            creation,
-            read,
-            self.inner.credits,
-        )
-    }
-
-    /// 工具调用 JSON 错误信息（转发内部 StreamContext）。缓冲流据此记 error。
-    pub fn tool_json_error_message(&self) -> Option<String> {
-        self.inner.tool_json_error_message()
-    }
-
-    pub fn has_empty_completion_error(&self) -> bool {
-        self.inner.has_empty_completion_error()
-    }
-
-    pub fn commit_cache(&self) {
-        self.inner.commit_cache();
     }
 }
 
@@ -3171,10 +3122,10 @@ mod tests {
     }
 
     #[test]
-    fn refusal_mid_tool_call_drops_the_call_without_json_error() {
+    fn refusal_mid_streamed_tool_call_ends_with_permission_error() {
         let mut ctx = refusal_ctx(false);
         let mut events = ctx.generate_initial_events();
-        // 参数只写了一半、从未收到 stop=true。
+        // 参数只写了一半、从未收到 stop=true；raw 工具的首片已经转发。
         events.extend(ctx.process_kiro_event(&Event::ToolUse(tool_evt(
             "toolu_half",
             "my_tool",
@@ -3185,6 +3136,43 @@ mod tests {
         events.extend(ctx.generate_final_events());
 
         assert!(ctx.tool_json_error_message().is_none());
+        assert_eq!(
+            ctx.tool_stream_refusal_message(),
+            Some(TOOL_STREAM_REFUSAL_MESSAGE)
+        );
+        let error = events.last().unwrap();
+        assert_eq!(error.event, "error");
+        assert_eq!(error.data["error"]["type"], "permission_error");
+        let tool_index = tool_block_index(&events, "toolu_half");
+        assert!(!has_block_stop(&events, tool_index), "半截工具块不得被关闭");
+        assert!(events.iter().all(|event| event.event != "message_stop"));
+    }
+
+    #[test]
+    fn refusal_mid_rewritten_tool_call_drops_the_call_without_json_error() {
+        // claude-code 模式的内置工具需要参数改写，不逐片转发：被拒答打断时客户端
+        // 从未看到这个调用，仍按普通拒答结束。
+        let mut map = HashMap::new();
+        map.insert("fs_write".to_string(), "Write".to_string());
+        let mut ctx = StreamContext::new_with_thinking(
+            "claude-opus-5",
+            10,
+            false,
+            map,
+            std::collections::HashSet::new(),
+        );
+        let mut events = ctx.generate_initial_events();
+        events.extend(ctx.process_kiro_event(&Event::ToolUse(tool_evt(
+            "toolu_half",
+            "fs_write",
+            r#"{"path":"/tm"#,
+            false,
+        ))));
+        events.extend(ctx.process_kiro_event(&cyber_refusal()));
+        events.extend(ctx.generate_final_events());
+
+        assert!(ctx.tool_json_error_message().is_none());
+        assert!(ctx.tool_stream_refusal_message().is_none());
         assert!(events.iter().all(|event| event.event != "error"));
         assert!(events.iter().all(|event| {
             event.event != "content_block_start"
@@ -3193,6 +3181,209 @@ mod tests {
         assert_eq!(message_delta(&events)["stop_reason"], "refusal");
         assert_eq!(collect_text_content(&events), "Blocked by policy.");
         assert!(events.iter().any(|event| event.event == "message_stop"));
+    }
+
+    fn tool_block_index(events: &[SseEvent], id: &str) -> serde_json::Value {
+        events
+            .iter()
+            .find(|e| e.event == "content_block_start" && e.data["content_block"]["id"] == id)
+            .unwrap_or_else(|| panic!("缺少 tool_use {id} 的 content_block_start"))
+            .data["index"]
+            .clone()
+    }
+
+    fn has_block_stop(events: &[SseEvent], index: serde_json::Value) -> bool {
+        events
+            .iter()
+            .any(|e| e.event == "content_block_stop" && e.data["index"] == index)
+    }
+
+    fn streamed_tool_input(events: &[SseEvent], index: &serde_json::Value) -> Vec<String> {
+        events
+            .iter()
+            .filter(|e| {
+                e.event == "content_block_delta"
+                    && &e.data["index"] == index
+                    && e.data["delta"]["type"] == "input_json_delta"
+            })
+            .map(|e| e.data["delta"]["partial_json"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn raw_tool_input_fragments_stream_before_stop() {
+        let mut ctx = refusal_ctx(false);
+        let _ = ctx.generate_initial_events();
+        let first = ctx.process_kiro_event(&Event::ToolUse(tool_evt(
+            "toolu_a", "my_tool", r#"{"pa"#, false,
+        )));
+        let index = tool_block_index(&first, "toolu_a");
+        assert_eq!(streamed_tool_input(&first, &index), vec![r#"{"pa"#]);
+        assert!(!has_block_stop(&first, index.clone()));
+
+        let second = ctx.process_kiro_event(&Event::ToolUse(tool_evt(
+            "toolu_a", "my_tool", r#"th":"/a"}"#, true,
+        )));
+        assert_eq!(streamed_tool_input(&second, &index), vec![r#"th":"/a"}"#]);
+        assert!(has_block_stop(&second, index));
+
+        let final_events = ctx.generate_final_events();
+        assert_eq!(message_delta(&final_events)["stop_reason"], "tool_use");
+        assert!(final_events.iter().all(|e| e.event != "error"));
+    }
+
+    #[test]
+    fn parallel_raw_tool_calls_keep_separate_indices() {
+        let mut ctx = refusal_ctx(false);
+        let mut events = ctx.generate_initial_events();
+        for (id, input, stop) in [
+            ("toolu_a", r#"{"x":"#, false),
+            ("toolu_b", r#"{"y":"#, false),
+            ("toolu_a", "1}", true),
+            ("toolu_b", "2}", true),
+        ] {
+            events.extend(
+                ctx.process_kiro_event(&Event::ToolUse(tool_evt(id, "my_tool", input, stop))),
+            );
+        }
+        events.extend(ctx.generate_final_events());
+        let a = tool_block_index(&events, "toolu_a");
+        let b = tool_block_index(&events, "toolu_b");
+        assert_ne!(a, b);
+        assert_eq!(streamed_tool_input(&events, &a).concat(), r#"{"x":1}"#);
+        assert_eq!(streamed_tool_input(&events, &b).concat(), r#"{"y":2}"#);
+        assert!(events.iter().any(|e| e.event == "message_stop"));
+    }
+
+    #[test]
+    fn raw_tool_with_empty_input_emits_empty_object_on_stop() {
+        let mut ctx = refusal_ctx(false);
+        let mut events = ctx.generate_initial_events();
+        let first = ctx.process_kiro_event(&Event::ToolUse(tool_evt("toolu_e", "noop", "", false)));
+        assert!(first.is_empty(), "空分片不应提前打开工具块");
+        events.extend(first);
+        events.extend(ctx.process_kiro_event(&Event::ToolUse(tool_evt("toolu_e", "noop", "", true))));
+        let index = tool_block_index(&events, "toolu_e");
+        assert_eq!(streamed_tool_input(&events, &index), vec!["{}"]);
+        assert!(has_block_stop(&events, index));
+    }
+
+    #[test]
+    fn raw_tool_late_name_flushes_held_prefix() {
+        let mut ctx = refusal_ctx(false);
+        let mut events = ctx.generate_initial_events();
+        // 首片没有工具名：先暂存，名字到达后连同前缀一并发出。
+        let first =
+            ctx.process_kiro_event(&Event::ToolUse(tool_evt("toolu_l", "", r#"{"k":"#, false)));
+        assert!(first.is_empty());
+        events.extend(ctx.process_kiro_event(&Event::ToolUse(tool_evt(
+            "toolu_l", "my_tool", "true}", true,
+        ))));
+        let index = tool_block_index(&events, "toolu_l");
+        assert_eq!(streamed_tool_input(&events, &index).concat(), r#"{"k":true}"#);
+        let start = events
+            .iter()
+            .find(|e| e.event == "content_block_start" && e.data["index"] == index)
+            .unwrap();
+        assert_eq!(start.data["content_block"]["name"], "my_tool");
+    }
+
+    #[test]
+    fn raw_tool_long_name_is_restored_while_streaming() {
+        let mut map = HashMap::new();
+        map.insert("short_abc".to_string(), "a_very_long_client_tool_name".to_string());
+        let mut ctx =
+            StreamContext::new_with_thinking("m", 1, false, map, std::collections::HashSet::new());
+        let _ = ctx.generate_initial_events();
+        let events = ctx.process_kiro_event(&Event::ToolUse(tool_evt(
+            "toolu_s", "short_abc", r#"{"a":"#, false,
+        )));
+        let index = tool_block_index(&events, "toolu_s");
+        let start = events
+            .iter()
+            .find(|e| e.event == "content_block_start" && e.data["index"] == index)
+            .unwrap();
+        assert_eq!(start.data["content_block"]["name"], "a_very_long_client_tool_name");
+        assert_eq!(streamed_tool_input(&events, &index), vec![r#"{"a":"#]);
+    }
+
+    #[test]
+    fn rewritten_builtin_tool_is_still_emitted_once_complete() {
+        let mut map = HashMap::new();
+        map.insert("fs_write".to_string(), "Write".to_string());
+        let mut ctx =
+            StreamContext::new_with_thinking("m", 1, false, map, std::collections::HashSet::new());
+        let _ = ctx.generate_initial_events();
+        let first = ctx.process_kiro_event(&Event::ToolUse(tool_evt(
+            "toolu_w", "fs_write", r#"{"path":"/a","#, false,
+        )));
+        assert!(first.is_empty(), "需要改写的工具必须等参数完整");
+        let done = ctx.process_kiro_event(&Event::ToolUse(tool_evt(
+            "toolu_w", "fs_write", r#""text":"hi"}"#, true,
+        )));
+        let index = tool_block_index(&done, "toolu_w");
+        let input: serde_json::Value =
+            serde_json::from_str(&streamed_tool_input(&done, &index).concat()).unwrap();
+        assert_eq!(input, json!({"file_path": "/a", "content": "hi"}));
+        assert!(has_block_stop(&done, index));
+    }
+
+    #[test]
+    fn truncated_streamed_tool_call_ends_with_error_and_keeps_block_open() {
+        let mut ctx = refusal_ctx(false);
+        let mut events = ctx.generate_initial_events();
+        events.extend(ctx.process_kiro_event(&Event::ToolUse(tool_evt(
+            "toolu_t", "my_tool", r#"{"path":"/tm"#, false,
+        ))));
+        events.extend(ctx.generate_final_events());
+        let index = tool_block_index(&events, "toolu_t");
+        assert!(!has_block_stop(&events, index));
+        let last = events.last().unwrap();
+        assert_eq!(last.event, "error");
+        assert_eq!(last.data["error"]["type"], "upstream_tool_json_error");
+        assert!(events.iter().all(|e| e.event != "message_stop" && e.event != "message_delta"));
+    }
+
+    #[test]
+    fn invalid_streamed_tool_json_ends_with_error_and_keeps_block_open() {
+        let mut ctx = refusal_ctx(false);
+        let mut events = ctx.generate_initial_events();
+        events.extend(ctx.process_kiro_event(&Event::ToolUse(tool_evt(
+            "toolu_i", "my_tool", r#"{"a":"#, false,
+        ))));
+        events.extend(ctx.process_kiro_event(&Event::ToolUse(tool_evt(
+            "toolu_i", "my_tool", "not json}", true,
+        ))));
+        events.extend(ctx.generate_final_events());
+        let index = tool_block_index(&events, "toolu_i");
+        assert!(!has_block_stop(&events, index));
+        assert_eq!(events.last().unwrap().event, "error");
+        assert!(ctx.tool_json_error_message().is_some());
+    }
+
+    #[test]
+    fn streamed_tool_output_tokens_do_not_grow_with_fragment_count() {
+        let input = r#"{"content":"the quick brown fox jumps over the lazy dog again and again"}"#;
+        let whole = {
+            let mut ctx = refusal_ctx(false);
+            let _ = ctx.generate_initial_events();
+            let _ = ctx.process_kiro_event(&Event::ToolUse(tool_evt("t", "my_tool", input, true)));
+            ctx.output_tokens
+        };
+        let split = {
+            let mut ctx = refusal_ctx(false);
+            let _ = ctx.generate_initial_events();
+            let chars: Vec<char> = input.chars().collect();
+            let pieces: Vec<String> = chars.chunks(3).map(|c| c.iter().collect()).collect();
+            let last = pieces.len() - 1;
+            for (i, piece) in pieces.iter().enumerate() {
+                let _ = ctx.process_kiro_event(&Event::ToolUse(tool_evt(
+                    "t", "my_tool", piece, i == last,
+                )));
+            }
+            ctx.output_tokens
+        };
+        assert_eq!(whole, split);
     }
 
     #[test]
@@ -3209,23 +3400,6 @@ mod tests {
 
         assert!(ctx.tool_json_error_message().is_some());
         assert!(events.iter().any(|event| event.event == "error"));
-    }
-
-    #[test]
-    fn buffered_opus_4_8_empty_completion_returns_error_not_success() {
-        let mut ctx = BufferedStreamContext::new(
-            "claude-opus-4-8",
-            10,
-            false,
-            HashMap::new(),
-            std::collections::HashSet::new(),
-        );
-
-        let events = ctx.finish_and_get_all_events();
-
-        assert!(ctx.has_empty_completion_error());
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event, "error");
     }
 
     #[test]

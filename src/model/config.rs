@@ -224,6 +224,20 @@ pub struct Config {
     #[serde(default = "default_tls_backend")]
     pub tls_backend: TlsBackend,
 
+    /// 与上游 API 建立连接的截止时间（秒）。
+    #[serde(default = "default_upstream_connect_timeout_secs")]
+    pub upstream_connect_timeout_secs: u64,
+
+    /// 等待上游响应头或下一次 body 读取的最长静默时间（秒）。
+    #[serde(default = "default_upstream_read_timeout_secs")]
+    pub upstream_read_timeout_secs: u64,
+
+    /// 整个上游请求（含 body）的截止时间（秒）。持续输出的流无法重置它，
+    /// 因此它同时限制了单次回复的最长时长。默认 0（不设）：仍在输出的流不会
+    /// 被中途切断，卡死的上游由 `upstream_read_timeout_secs` 切断。
+    #[serde(default = "default_upstream_total_timeout_secs")]
+    pub upstream_total_timeout_secs: u64,
+
     /// 外部 count_tokens API 地址（可选）
     #[serde(default)]
     pub count_tokens_api_url: Option<String>,
@@ -297,6 +311,63 @@ pub struct Config {
     /// 账号级风控冷却时长（秒，默认 1800 = 30 分钟）。
     #[serde(default = "default_account_throttle_cooldown_secs")]
     pub account_throttle_cooldown_secs: u64,
+
+    /// 账号级 429 在命中窗口内累计多少次才冷却并切换凭据（默认 1，即首次命中就切换）。
+    ///
+    /// 大于 1 时，未达阈值的命中只在原凭据上退避 `account_throttle_retry_delay_ms` 后重试，
+    /// 用于容忍上游偶发的账号级 429。
+    #[serde(default = "default_account_throttle_min_hits")]
+    pub account_throttle_min_hits: u32,
+
+    /// 账号级 429 未达冷却阈值时，原凭据重试前的退避毫秒数（默认 800）。
+    #[serde(default = "default_account_throttle_retry_delay_ms")]
+    pub account_throttle_retry_delay_ms: u64,
+
+    /// 账号级 429 命中计数的时间窗口（秒，默认 60）。窗口过期后从 1 重新计数。
+    #[serde(default = "default_account_throttle_hit_window_secs")]
+    pub account_throttle_hit_window_secs: u64,
+
+    /// 非账号级 429（如 `INSUFFICIENT_MODEL_CAPACITY`）是否在网关内重试（默认 true）。
+    ///
+    /// 关闭后这类 429 直接返回客户端，由客户端自行退避。
+    #[serde(default = "default_true")]
+    pub model_api_429_retry_enabled: bool,
+
+    /// 当前请求作用域没有可用凭据时，是否恢复因连续失败（`TooManyFailures`）禁用的凭据（默认 true）。
+    #[serde(default = "default_true")]
+    pub self_heal_enabled: bool,
+
+    /// 同一凭据两次自愈之间的最小间隔秒数（默认 300）。
+    #[serde(default = "default_self_heal_min_interval_secs")]
+    pub self_heal_min_interval_secs: u64,
+
+    /// 同一凭据连续自愈后仍无成功调用的最大轮数（默认 5，0 表示不限）。
+    /// 达到上限后保持禁用，等待人工处理。
+    #[serde(default = "default_self_heal_max_consecutive_rounds")]
+    pub self_heal_max_consecutive_rounds: u32,
+
+    /// 是否识别上游的账号封禁（suspended）响应并以 `Suspended` 原因禁用凭据（默认 true）。
+    #[serde(default = "default_true")]
+    pub suspended_detection_enabled: bool,
+
+    /// 额外的封禁关键词（大小写不敏感，任一命中即视为封禁）。
+    #[serde(default)]
+    pub suspended_ban_keywords: Vec<String>,
+
+    /// 会话粘性路由：同一 conversationId 的后续请求优先沿用上一轮成功的凭据（默认 true）。
+    #[serde(default = "default_true")]
+    pub session_affinity_enabled: bool,
+
+    /// 会话绑定有效期秒数（默认 3600，下限 60）。
+    #[serde(default = "default_session_affinity_ttl_secs")]
+    pub session_affinity_ttl_secs: u64,
+
+    /// 逐凭据模型列表缓存有效期秒数（默认 3600）。
+    ///
+    /// 缓存用于模型感知路由：凭据的模型列表中不含请求模型时跳过该凭据；
+    /// 缓存缺失时回退到按订阅名（FREE 不支持 Opus）判断。
+    #[serde(default = "default_model_cache_ttl_secs")]
+    pub model_cache_ttl_secs: u64,
 
     /// 月度额度重置后是否自动恢复因额度耗尽（`QuotaExceeded`）而禁用的凭据（默认 false）。
     ///
@@ -389,6 +460,19 @@ fn default_tls_backend() -> TlsBackend {
     TlsBackend::Rustls
 }
 
+fn default_upstream_connect_timeout_secs() -> u64 {
+    15
+}
+
+fn default_upstream_read_timeout_secs() -> u64 {
+    120
+}
+
+fn default_upstream_total_timeout_secs() -> u64 {
+    // 不设整请求截止时间，静默由读超时（默认 120 秒）负责。
+    0
+}
+
 fn default_load_balancing_mode() -> String {
     // 默认最少负载：把请求优先分给当前在途请求数最少的凭据，避免高优先级凭据被打爆。
     "least_conn".to_string()
@@ -404,6 +488,38 @@ fn default_account_throttle_failover() -> bool {
 
 fn default_account_throttle_cooldown_secs() -> u64 {
     30 * 60
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_account_throttle_min_hits() -> u32 {
+    1
+}
+
+fn default_account_throttle_retry_delay_ms() -> u64 {
+    800
+}
+
+fn default_account_throttle_hit_window_secs() -> u64 {
+    60
+}
+
+fn default_self_heal_min_interval_secs() -> u64 {
+    300
+}
+
+fn default_session_affinity_ttl_secs() -> u64 {
+    3600
+}
+
+fn default_model_cache_ttl_secs() -> u64 {
+    3600
+}
+
+fn default_self_heal_max_consecutive_rounds() -> u32 {
+    5
 }
 
 fn default_retry_mode() -> RetryMode {
@@ -452,6 +568,9 @@ impl Default for Config {
             system_version: default_system_version(),
             node_version: default_node_version(),
             tls_backend: default_tls_backend(),
+            upstream_connect_timeout_secs: default_upstream_connect_timeout_secs(),
+            upstream_read_timeout_secs: default_upstream_read_timeout_secs(),
+            upstream_total_timeout_secs: default_upstream_total_timeout_secs(),
             count_tokens_api_url: None,
             count_tokens_api_key: None,
             count_tokens_auth_type: default_count_tokens_auth_type(),
@@ -468,6 +587,18 @@ impl Default for Config {
             proxy_balancing_mode: default_proxy_balancing_mode(),
             account_throttle_failover: default_account_throttle_failover(),
             account_throttle_cooldown_secs: default_account_throttle_cooldown_secs(),
+            account_throttle_min_hits: default_account_throttle_min_hits(),
+            account_throttle_retry_delay_ms: default_account_throttle_retry_delay_ms(),
+            account_throttle_hit_window_secs: default_account_throttle_hit_window_secs(),
+            model_api_429_retry_enabled: true,
+            self_heal_enabled: true,
+            self_heal_min_interval_secs: default_self_heal_min_interval_secs(),
+            self_heal_max_consecutive_rounds: default_self_heal_max_consecutive_rounds(),
+            suspended_detection_enabled: true,
+            suspended_ban_keywords: Vec::new(),
+            session_affinity_enabled: true,
+            session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            model_cache_ttl_secs: default_model_cache_ttl_secs(),
             quota_reset_recovery_enabled: false,
             retry_mode: default_retry_mode(),
             retry_policy: None,
@@ -547,6 +678,34 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_deadlines_default_for_existing_configs() {
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.upstream_connect_timeout_secs, 15);
+        assert_eq!(config.upstream_read_timeout_secs, 120);
+        assert_eq!(Config::default().upstream_connect_timeout_secs, 15);
+        assert_eq!(Config::default().upstream_read_timeout_secs, 120);
+    }
+
+    /// 默认不设整请求截止时间，仍在输出的长回复不会被切断。
+    #[test]
+    fn upstream_total_timeout_defaults_to_disabled() {
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.upstream_total_timeout_secs, 0);
+        assert_eq!(Config::default().upstream_total_timeout_secs, 0);
+    }
+
+    #[test]
+    fn upstream_deadlines_accept_explicit_values() {
+        let config: Config = serde_json::from_str(
+            r#"{"upstreamConnectTimeoutSecs":7,"upstreamReadTimeoutSecs":45,"upstreamTotalTimeoutSecs":1800}"#,
+        )
+        .unwrap();
+        assert_eq!(config.upstream_connect_timeout_secs, 7);
+        assert_eq!(config.upstream_read_timeout_secs, 45);
+        assert_eq!(config.upstream_total_timeout_secs, 1800);
+    }
 
     #[test]
     fn quota_reset_recovery_is_disabled_by_default() {

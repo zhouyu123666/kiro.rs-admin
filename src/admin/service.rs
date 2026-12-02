@@ -25,7 +25,8 @@ use crate::model::config::{Config, RetryMode};
 use super::error::AdminServiceError;
 use super::proxy_pool::{GetUrlResult, ProxyPoolManager};
 use super::types::{
-    AccountThrottleConfigResponse, AccountUsageItem, AccountsUsageResponse, AddCredentialRequest,
+    AccountThrottleConfigResponse, SessionAffinityConfigResponse, SetSessionAffinityConfigRequest,
+    AccountUsageItem, AccountsUsageResponse, AddCredentialRequest,
     AddCredentialResponse, AssignProxyRequest, AssignRoundRobinResponse, AvailableModelItem,
     AvailableModelsResponse, BalanceResponse, BatchAddProxyRequest, BatchImportEvent,
     CheckRateLimitRequest, CompleteSocialLoginRequest, CredentialResponseTestResponse,
@@ -1330,6 +1331,8 @@ impl AdminService {
             if let Err(e) = self.get_balance(credential_id).await {
                 tracing::warn!("添加凭据后刷新余额失败（不影响凭据添加）: {}", e);
             }
+            // 后台预热模型缓存，让模型感知路由尽快生效（直接导入路径由后台周期任务补齐）
+            self.token_manager.warm_model_cache_for(credential_id);
         }
 
         Ok(AddCredentialResponse {
@@ -2105,6 +2108,9 @@ impl AdminService {
         AccountThrottleConfigResponse {
             failover: self.token_manager.get_account_throttle_failover(),
             cooldown_secs: self.token_manager.get_account_throttle_cooldown_secs(),
+            min_hits: self.token_manager.get_account_throttle_min_hits(),
+            retry_delay_ms: self.token_manager.get_account_throttle_retry_delay_ms(),
+            hit_window_secs: self.token_manager.get_account_throttle_hit_window_secs(),
         }
     }
 
@@ -2113,17 +2119,51 @@ impl AdminService {
         &self,
         req: SetAccountThrottleConfigRequest,
     ) -> Result<AccountThrottleConfigResponse, AdminServiceError> {
-        if req.failover.is_none() && req.cooldown_secs.is_none() {
+        let update = crate::kiro::token_manager::AccountThrottleUpdate {
+            failover: req.failover,
+            cooldown_secs: req.cooldown_secs,
+            min_hits: req.min_hits,
+            retry_delay_ms: req.retry_delay_ms,
+            hit_window_secs: req.hit_window_secs,
+        };
+        if update.failover.is_none()
+            && update.cooldown_secs.is_none()
+            && update.min_hits.is_none()
+            && update.retry_delay_ms.is_none()
+            && update.hit_window_secs.is_none()
+        {
             return Err(AdminServiceError::InvalidCredential(
-                "至少提供 failover 或 cooldownSecs 一个字段".to_string(),
+                "至少提供 failover、cooldownSecs、minHits、retryDelayMs、hitWindowSecs 中的一个字段"
+                    .to_string(),
             ));
         }
 
         self.token_manager
-            .set_account_throttle_config(req.failover, req.cooldown_secs)
+            .set_account_throttle_config(update)
             .map_err(|e| AdminServiceError::InvalidCredential(e.to_string()))?;
 
         Ok(self.get_account_throttle_config())
+    }
+
+    /// 获取会话粘性路由配置与命中统计
+    pub fn get_session_affinity_config(&self) -> SessionAffinityConfigResponse {
+        self.token_manager.session_affinity().stats()
+    }
+
+    /// 更新会话粘性路由配置
+    pub fn set_session_affinity_config(
+        &self,
+        req: SetSessionAffinityConfigRequest,
+    ) -> Result<SessionAffinityConfigResponse, AdminServiceError> {
+        if req.enabled.is_none() && req.ttl_secs.is_none() {
+            return Err(AdminServiceError::InvalidCredential(
+                "至少提供 enabled、ttlSecs 中的一个字段".to_string(),
+            ));
+        }
+        self.token_manager
+            .set_session_affinity_config(req.enabled, req.ttl_secs)
+            .map_err(|e| AdminServiceError::InvalidCredential(e.to_string()))?;
+        Ok(self.get_session_affinity_config())
     }
 
     /// 获取月度额度重置后自动恢复配置
