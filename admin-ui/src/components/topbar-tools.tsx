@@ -1,7 +1,7 @@
 import { forwardRef, useEffect, useState, type ComponentPropsWithoutRef } from 'react'
 import {
   Activity, RefreshCw, UploadCloud, Settings, Key, Wand2, Eye, EyeOff, Copy,
-  MoreHorizontal, ShieldAlert, ShieldCheck, Gauge, Shuffle,
+  MoreHorizontal, ShieldAlert, ShieldCheck, Gauge, Shuffle, SlidersHorizontal,
 } from 'lucide-react'
 import { useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
@@ -17,7 +17,7 @@ import {
   DropdownMenuItem, DropdownMenuLabel,
 } from '@/components/ui/dropdown-menu'
 import {
-  useLoadBalancingMode, useSetLoadBalancingMode,
+  useLoadBalancingMode, useSetLoadBalancingMode, useSetLoadBalancingConfig,
   useAccountThrottleConfig, useSetAccountThrottleConfig,
   useQuotaResetRecoveryConfig, useSetQuotaResetRecoveryConfig,
   useToolCompatibilityMode, useSetToolCompatibilityMode,
@@ -31,6 +31,7 @@ import {
 import { extractErrorMessage, generateApiKey } from '@/lib/utils'
 import { ImageUpdateDialog } from '@/components/image-update-dialog'
 import { ModelMappingsDialog } from '@/components/model-mappings-dialog'
+import { AdvancedSettingsDialog } from '@/components/advanced-settings-dialog'
 
 /**
  * 顶栏右侧通用工具栏：负载均衡切换、刷新、在线更新、设置（Key 管理）。
@@ -54,6 +55,7 @@ export function TopbarTools({ compact = false }: TopbarToolsProps) {
 
   const [imageUpdateOpen, setImageUpdateOpen] = useState(false)
   const [modelMappingsOpen, setModelMappingsOpen] = useState(false)
+  const [advancedOpen, setAdvancedOpen] = useState(false)
   const [keyDialogOpen, setKeyDialogOpen] = useState(false)
   const [newKey, setNewKey] = useState('')
   const [showPlain, setShowPlain] = useState(false)
@@ -124,6 +126,7 @@ export function TopbarTools({ compact = false }: TopbarToolsProps) {
     loadBalancingMode: loadBalancingData?.mode,
     openImageUpdate: () => setImageUpdateOpen(true),
     openModelMappings: () => setModelMappingsOpen(true),
+    openAdvanced: () => setAdvancedOpen(true),
     openKeyDialog,
     retryPolicy,
     setRetryPolicy: (mode: RetryMode, customPolicy?: RetryPolicy | null) =>
@@ -149,6 +152,7 @@ export function TopbarTools({ compact = false }: TopbarToolsProps) {
       {compact ? <CompactTools controls={controls} /> : <FullTools controls={controls} />}
       <ImageUpdateDialog open={imageUpdateOpen} onOpenChange={setImageUpdateOpen} />
       <ModelMappingsDialog open={modelMappingsOpen} onOpenChange={setModelMappingsOpen} />
+      <AdvancedSettingsDialog open={advancedOpen} onOpenChange={setAdvancedOpen} />
 
       <Dialog
         open={keyDialogOpen}
@@ -257,6 +261,7 @@ interface ToolControls {
   loadBalancingMode?: LoadBalancingMode
   openImageUpdate: () => void
   openModelMappings: () => void
+  openAdvanced: () => void
   openKeyDialog: () => void
   retryPolicy?: RetryPolicyConfig
   setRetryPolicy: (mode: RetryMode, customPolicy?: RetryPolicy | null) => void
@@ -282,6 +287,7 @@ function FullTools({ controls }: { controls: ToolControls }) {
       <KeySettingsMenu
         onOpenKeyDialog={controls.openKeyDialog}
         onOpenModelMappings={controls.openModelMappings}
+        onOpenAdvanced={controls.openAdvanced}
       />
     </>
   )
@@ -322,8 +328,12 @@ function CompactTools({ controls }: { controls: ToolControls }) {
         </DropdownMenuItem>
         <RetryCompactItems controls={controls} />
         <ThrottleCompactItems {...throttleProps} />
+        <InvertPriorityItems />
         <QuotaResetRecoveryItems />
         <ToolCompatibilityItems />
+        <DropdownMenuItem onSelect={controls.openAdvanced}>
+          <SlidersHorizontal />高级设置（自愈 / 超时 / 粘性 / 响应头）
+        </DropdownMenuItem>
         <DropdownMenuLabel>模型</DropdownMenuLabel>
         <DropdownMenuItem onSelect={controls.openModelMappings}>
           <Shuffle />模型映射（请求时模型名转发）
@@ -657,9 +667,11 @@ function ImageUpdateButton({ controls }: { controls: ToolControls }) {
 function KeySettingsMenu({
   onOpenKeyDialog,
   onOpenModelMappings,
+  onOpenAdvanced,
 }: {
   onOpenKeyDialog: () => void
   onOpenModelMappings: () => void
+  onOpenAdvanced: () => void
 }) {
   return (
     <DropdownMenu>
@@ -669,8 +681,12 @@ function KeySettingsMenu({
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-72">
+        <InvertPriorityItems />
         <QuotaResetRecoveryItems />
         <ToolCompatibilityItems />
+        <DropdownMenuItem onSelect={onOpenAdvanced}>
+          <SlidersHorizontal />高级设置（自愈 / 超时 / 粘性 / 响应头）
+        </DropdownMenuItem>
         <DropdownMenuLabel>模型</DropdownMenuLabel>
         <DropdownMenuItem onSelect={onOpenModelMappings}>
           <Shuffle />模型映射（请求时模型名转发）
@@ -734,6 +750,43 @@ function QuotaResetRecoveryItems() {
  * 开启时把 Claude Code 内置工具（Write/Edit/Bash/Read…）双向适配为 Kiro 内置工具；
  * 关闭即 raw 模式，原样透传客户端工具名和 schema。切换后新请求立即生效并写入 config.json。
  */
+/** 优先级反转开关：开启后 priority 数值越大越优先（分组可单独覆盖） */
+function InvertPriorityItems() {
+  const { data, isLoading } = useLoadBalancingMode()
+  const { mutate, isPending } = useSetLoadBalancingConfig()
+  const inverted = data?.invertPriority ?? false
+
+  const handleToggle = (next: boolean) => {
+    mutate({ invertPriority: next }, {
+      onSuccess: () => toast.success(next ? '已切换为数值大者优先' : '已切换为数值小者优先'),
+      onError: (err) => toast.error(`保存失败: ${extractErrorMessage(err)}`),
+    })
+  }
+
+  return (
+    <>
+      <DropdownMenuLabel>优先级方向</DropdownMenuLabel>
+      <div className="px-2 pb-2">
+        <div className="flex items-center justify-between gap-2 rounded-md bg-secondary/40 px-2.5 py-2">
+          <div className="text-xs">
+            <div className="font-medium text-foreground">
+              {isLoading ? '加载中…' : inverted ? '数值大者优先' : '数值小者优先'}
+            </div>
+            <div className="text-muted-foreground leading-snug">
+              影响优先级模式选号和各模式的平局排序；分组可单独覆盖
+            </div>
+          </div>
+          <Switch
+            checked={inverted}
+            disabled={isLoading || isPending}
+            onCheckedChange={handleToggle}
+          />
+        </div>
+      </div>
+    </>
+  )
+}
+
 function ToolCompatibilityItems() {
   const { data, isLoading } = useToolCompatibilityMode()
   const { mutate, isPending } = useSetToolCompatibilityMode()

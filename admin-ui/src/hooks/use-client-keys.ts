@@ -7,6 +7,7 @@ import {
   setClientKeyDisabled,
   resetClientKeyStats,
   rotateClientKey,
+  setClientKeyMaxCredits,
 } from '@/api/client-keys'
 import type { CreateClientKeyRequest, UpdateClientKeyRequest } from '@/types/api'
 
@@ -48,6 +49,15 @@ export function useSetClientKeyDisabled() {
   return useMutation({
     mutationFn: ({ id, disabled }: { id: number; disabled: boolean }) =>
       setClientKeyDisabled(id, disabled),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['client-keys'] }),
+  })
+}
+
+export function useSetClientKeyMaxCredits() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, maxCredits }: { id: number; maxCredits: number | null }) =>
+      setClientKeyMaxCredits(id, maxCredits),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['client-keys'] }),
   })
 }

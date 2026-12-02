@@ -57,6 +57,8 @@ function outcomeStyle(outcome: string): {
       return { label: '成功', variant: 'success' }
     case 'quota_exhausted':
       return { label: '额度耗尽', variant: 'warning' }
+    case 'local_rate_limited':
+      return { label: '本地限流', variant: 'outline' }
     case 'account_throttled':
       return { label: '账号风控', variant: 'warning' }
     case 'auth_failed':
@@ -143,6 +145,7 @@ const ERROR_TYPE_OPTIONS = [
   { value: '', label: '全部错误类型' },
   { value: 'quota_exhausted', label: '额度耗尽' },
   { value: 'account_throttled', label: '账号风控' },
+  { value: 'local_rate_limited', label: '本地限流' },
   { value: 'auth_failed', label: '鉴权失败' },
   { value: 'account_suspended', label: '账号封禁' },
   { value: 'transient', label: '瞬态错误' },
@@ -335,6 +338,14 @@ function TraceRow({ rec }: { rec: TraceRecord }) {
         </td>
         <td className="py-2.5 pr-3">
           <StatusBadge status={rec.finalStatus} />
+          {rec.stopReason === 'refusal' && (
+            <Badge variant="destructive" className="ml-1">拒答</Badge>
+          )}
+          {(rec.thinkingMatch === 'mismatch' || rec.thinkingMatch === 'downgraded') && (
+            <Badge variant="warning" className="ml-1" title="思考请求与返回不一致">
+              思考{rec.thinkingMatch === 'mismatch' ? '异常' : '降级'}
+            </Badge>
+          )}
         </td>
         <TraceCredentialCell rec={rec} />
         <td className="py-2.5 pr-3 text-[12px] tabular-nums">
@@ -381,7 +392,159 @@ function ExpandedTraceRow({ rec }: { rec: TraceRecord }) {
   )
 }
 
-/** 展开后的链路详情：错误摘要 + 每跳时间线 */
+const STICKY_LABEL: Record<string, string> = {
+  hit: '命中',
+  miss_first: '首次绑定',
+  miss_unavailable: '原凭据不可用，已换绑',
+  off: '未启用',
+}
+
+const THINKING_MODE_LABEL: Record<string, string> = {
+  native: '原生思考',
+  redacted: '加密思考',
+  tag: '标签提取',
+  suppressed: '已屏蔽（未开启思考）',
+  none: '无',
+}
+
+const THINKING_MATCH_STYLE: Record<string, { label: string; variant: 'success' | 'warning' | 'destructive' }> = {
+  match: { label: '一致', variant: 'success' },
+  downgraded: { label: '降级', variant: 'warning' },
+  mismatch: { label: '不一致', variant: 'destructive' },
+}
+
+/** 路由、来源与思考三段核对 */
+function RouteThinkingDetail({ rec }: { rec: TraceRecord }) {
+  const items: { label: string; value: React.ReactNode }[] = []
+  if (rec.sessionId) items.push({ label: '会话', value: <span className="font-mono">{rec.sessionId}</span> })
+  if (rec.stickyOutcome) {
+    const prev = rec.previousCredentialId ? `（原 #${rec.previousCredentialId}）` : ''
+    items.push({ label: '会话粘性', value: (STICKY_LABEL[rec.stickyOutcome] ?? rec.stickyOutcome) + prev })
+  }
+  if (rec.clientIp) items.push({ label: '客户端 IP', value: <span className="font-mono">{rec.clientIp}</span> })
+  if (rec.usageSource) {
+    items.push({ label: '用量来源', value: rec.usageSource === 'simulated' ? '本地缓存计量估算' : '无' })
+  }
+  if (rec.clientEffort || rec.upstreamEffort) {
+    items.push({
+      label: '思考请求 → 下发',
+      value: <span className="font-mono">{`${rec.clientEffort ?? '—'} → ${rec.upstreamEffort ?? '—'}`}</span>,
+    })
+  }
+  if (rec.returnedThinkingMode) {
+    const chars = rec.returnedThinkingChars ? ` · ${rec.returnedThinkingChars} 字符` : ''
+    items.push({
+      label: '思考返回',
+      value: (THINKING_MODE_LABEL[rec.returnedThinkingMode] ?? rec.returnedThinkingMode) + chars,
+    })
+  }
+  if (rec.thinkingMatch) {
+    const st = THINKING_MATCH_STYLE[rec.thinkingMatch]
+    items.push({
+      label: '思考核对',
+      value: st ? <Badge variant={st.variant}>{st.label}</Badge> : rec.thinkingMatch,
+    })
+  }
+  if (rec.stopReason) {
+    items.push({
+      label: '终止原因',
+      value: rec.stopReason === 'refusal' ? <Badge variant="destructive">refusal（拒答）</Badge> : rec.stopReason,
+    })
+  }
+  if (items.length === 0) return null
+  return (
+    <div className="grid gap-x-6 gap-y-1.5 rounded-lg border border-border/50 bg-secondary/30 px-3 py-2 text-[12px] sm:grid-cols-2 lg:grid-cols-3">
+      {items.map((it) => (
+        <div key={it.label} className="flex min-w-0 items-center gap-2">
+          <span className="shrink-0 text-muted-foreground">{it.label}</span>
+          <span className="min-w-0 truncate">{it.value}</span>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+/**
+ * 计费面板：输入按「缓存读取 / 缓存写入 / 未缓存」拆分，配合输出与上游 Credit。
+ * 用量全为 0（请求未到达上游）时不显示。
+ */
+function BillingPanel({ rec }: { rec: TraceRecord }) {
+  const fresh = rec.inputTokens ?? 0
+  const creation = rec.cacheCreationTokens ?? 0
+  const read = rec.cacheReadTokens ?? 0
+  const output = rec.outputTokens ?? 0
+  const prompt = fresh + creation + read
+  const total = rec.totalTokens ?? prompt + output
+  const credit = rec.credits ?? 0
+  if (total === 0 && credit === 0) return null
+
+  const pct = (n: number) => (prompt > 0 ? (n / prompt) * 100 : 0)
+  const perK = prompt + output > 0 && credit > 0 ? credit / ((prompt + output) / 1000) : null
+  const segments = [
+    { label: '缓存读取', value: read, cls: 'bg-emerald-500' },
+    { label: '缓存写入', value: creation, cls: 'bg-amber-500' },
+    { label: '未缓存输入', value: fresh, cls: 'bg-sky-500/70' },
+  ]
+  const cells: { label: string; value: string; hint: string }[] = [
+    { label: '总输入', value: formatTokenFull(prompt), hint: '含缓存读写' },
+    { label: '缓存读取', value: formatTokenFull(read), hint: read > 0 ? `占输入 ${pct(read).toFixed(1)}%` : '未命中' },
+    { label: '缓存写入', value: formatTokenFull(creation), hint: '新建断点' },
+    { label: '未缓存输入', value: formatTokenFull(fresh), hint: '全价部分' },
+    { label: '输出', value: formatTokenFull(output), hint: '模型生成' },
+    {
+      label: 'Credit',
+      value: credit > 0 ? credit.toFixed(4) : '—',
+      hint: perK != null ? `${perK.toFixed(4)} / 千 Token` : '上游未下发',
+    },
+  ]
+
+  return (
+    <div className="space-y-2 rounded-lg border border-border/50 bg-secondary/30 px-3 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+        <span className="font-medium">计费</span>
+        <span className="font-mono text-muted-foreground">
+          总计 {formatTokenFull(total)} Token
+          {rec.usageSource === 'simulated' && ' · 缓存字段为本地估算'}
+        </span>
+      </div>
+      {prompt > 0 && (
+        <div className="space-y-1">
+          <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-secondary">
+            {segments.map((seg) =>
+              seg.value > 0 ? (
+                <div
+                  key={seg.label}
+                  className={seg.cls}
+                  style={{ width: `${pct(seg.value)}%` }}
+                  title={`${seg.label}: ${formatTokenFull(seg.value)}`}
+                />
+              ) : null,
+            )}
+          </div>
+          <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-muted-foreground">
+            {segments.map((seg) => (
+              <span key={seg.label} className="inline-flex items-center gap-1">
+                <span className={`inline-block h-1.5 w-1.5 rounded-full ${seg.cls}`} />
+                {seg.label} {pct(seg.value).toFixed(1)}%
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+        {cells.map((c) => (
+          <div key={c.label} className="rounded-md bg-background/60 px-2 py-1.5">
+            <div className="text-[11px] text-muted-foreground">{c.label}</div>
+            <div className="font-mono text-[13px] font-semibold tabular-nums">{c.value}</div>
+            <div className="text-[10px] text-muted-foreground/80">{c.hint}</div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+/** 展开后的链路详情：错误摘要 + 计费 + 路由/思考 + 每跳时间线 */
 function ExpandedDetail({ rec }: { rec: TraceRecord }) {
   return (
     <div className="space-y-3">
@@ -395,6 +558,8 @@ function ExpandedDetail({ rec }: { rec: TraceRecord }) {
           中断前已发送 {rec.interruptedAfterBytes} 字节
         </div>
       )}
+      <BillingPanel rec={rec} />
+      <RouteThinkingDetail rec={rec} />
       {rec.stages && rec.stages.length > 0 && <StageTimeline stages={rec.stages} />}
       <div className="text-[12px] font-medium text-muted-foreground">
         尝试链路（{rec.attempts.length} 次
@@ -562,6 +727,13 @@ export function TraceLogPage() {
   const [keyId, setKeyId] = useState('')
   const [group, setGroup] = useState('')
   const [onlyFailed, setOnlyFailed] = useState(false)
+  const [onlyThinkingAnomaly, setOnlyThinkingAnomaly] = useState(false)
+  const [onlyRefusal, setOnlyRefusal] = useState(false)
+  // 文本筛选：输入框草稿 → 回车或失焦后生效，避免逐字请求
+  const [sessionDraft, setSessionDraft] = useState('')
+  const [sessionId, setSessionId] = useState('')
+  const [ipDraft, setIpDraft] = useState('')
+  const [clientIp, setClientIp] = useState('')
   const [page, setPage] = useState(0)
 
   const { data: keysData } = useClientKeys()
@@ -588,6 +760,10 @@ export function TraceLogPage() {
     keyId: keyId ? Number(keyId) : undefined,
     group: group || undefined,
     onlyFailed: onlyFailed || undefined,
+    onlyThinkingAnomaly: onlyThinkingAnomaly || undefined,
+    onlyRefusal: onlyRefusal || undefined,
+    sessionId: sessionId || undefined,
+    clientIp: clientIp || undefined,
     limit: PAGE_SIZE,
     offset: page * PAGE_SIZE,
   }
@@ -643,6 +819,63 @@ export function TraceLogPage() {
           >
             只看失败
           </Button>
+          <Button
+            size="sm"
+            variant={onlyThinkingAnomaly ? 'default' : 'outline'}
+            onClick={() => {
+              setOnlyThinkingAnomaly((v) => !v)
+              setPage(0)
+            }}
+            title="思考请求与上游返回不一致或被降级"
+          >
+            思考异常
+          </Button>
+          <Button
+            size="sm"
+            variant={onlyRefusal ? 'default' : 'outline'}
+            onClick={() => {
+              setOnlyRefusal((v) => !v)
+              setPage(0)
+            }}
+          >
+            仅拒答
+          </Button>
+          <Input
+            className="h-8 w-[160px] text-[12px]"
+            placeholder="会话 ID（回车）"
+            value={sessionDraft}
+            onChange={(e) => setSessionDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                setSessionId(sessionDraft.trim())
+                setPage(0)
+              }
+            }}
+            onBlur={() => {
+              if (sessionDraft.trim() !== sessionId) {
+                setSessionId(sessionDraft.trim())
+                setPage(0)
+              }
+            }}
+          />
+          <Input
+            className="h-8 w-[130px] text-[12px]"
+            placeholder="客户端 IP（回车）"
+            value={ipDraft}
+            onChange={(e) => setIpDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                setClientIp(ipDraft.trim())
+                setPage(0)
+              }
+            }}
+            onBlur={() => {
+              if (ipDraft.trim() !== clientIp) {
+                setClientIp(ipDraft.trim())
+                setPage(0)
+              }
+            }}
+          />
           <GovernanceButton />
           <Button size="sm" variant="outline" onClick={() => refetch()} disabled={isFetching}>
             <RefreshCw className={`h-3.5 w-3.5 ${isFetching ? 'animate-spin' : ''}`} />

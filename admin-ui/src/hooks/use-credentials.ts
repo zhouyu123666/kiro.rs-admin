@@ -14,6 +14,11 @@ import {
   updateRefreshToken,
   getLoadBalancingMode,
   setLoadBalancingMode,
+  setLoadBalancingConfig,
+  getProxyFailoverConfig,
+  setProxyFailoverConfig,
+  rotateCredentialProxies,
+  auditSuspendedCredentials,
   getAccountThrottleConfig,
   setAccountThrottleConfig,
   getQuotaResetRecoveryConfig,
@@ -198,6 +203,59 @@ export function useSetLoadBalancingMode() {
     mutationFn: setLoadBalancingMode,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['loadBalancingMode'] })
+    },
+  })
+}
+
+// 设置负载均衡配置（模式 / 优先级反转）
+export function useSetLoadBalancingConfig() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: setLoadBalancingConfig,
+    onSuccess: (data) => {
+      queryClient.setQueryData(['loadBalancingMode'], data)
+      queryClient.invalidateQueries({ queryKey: ['credentials'] })
+    },
+  })
+}
+
+// 代理故障转移配置
+export function useProxyFailoverConfig() {
+  return useQuery({
+    queryKey: ['proxyFailoverConfig'],
+    queryFn: getProxyFailoverConfig,
+  })
+}
+
+export function useSetProxyFailoverConfig() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: setProxyFailoverConfig,
+    onSuccess: (data) => {
+      queryClient.setQueryData(['proxyFailoverConfig'], data)
+    },
+  })
+}
+
+// 立即轮换凭据代理
+export function useRotateCredentialProxies() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: rotateCredentialProxies,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['credentials'] })
+      queryClient.invalidateQueries({ queryKey: ['proxy-pool'] })
+    },
+  })
+}
+
+// 用历史日志排查封号
+export function useAuditSuspendedCredentials() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: auditSuspendedCredentials,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['credentials'] })
     },
   })
 }

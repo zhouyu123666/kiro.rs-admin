@@ -889,6 +889,18 @@ pub(crate) async fn set_user_preference(
 // 多凭据 Token 管理器
 // ============================================================================
 
+/// 分组级调度覆盖。字段为 None 时回退全局配置。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupDispatchOverride {
+    pub load_balancing_mode: Option<String>,
+    pub invert_priority: Option<bool>,
+}
+
+/// 优先级排序键：数值越小越优先；`invert` 时反转（数值越大越优先）
+fn priority_key(priority: u32, invert: bool) -> u32 {
+    if invert { u32::MAX - priority } else { priority }
+}
+
 /// 单个凭据条目的状态
 struct CredentialEntry {
     /// 凭据唯一 ID
@@ -921,6 +933,8 @@ struct CredentialEntry {
     /// 凭据交给调用方时 +1，请求结束时 -1（由 InFlightGuard 负责）。
     /// 不持久化，进程重启归零（与 throttled_until 同类，纯运行时状态）。
     in_flight: u32,
+    /// 平滑加权轮询（SWRR）的当前权重。balanced 模式用，不持久化。
+    current_weight: i64,
     /// 最近 60 秒内「对该账号上游发起请求」的时间戳队列（RPM 滑动窗口计数）。
     /// record_request 时 push 队尾并剔除过期项；不持久化，进程重启清空。
     recent_requests: VecDeque<Instant>,
@@ -1013,6 +1027,12 @@ pub struct CredentialEntrySnapshot {
     pub priority: u32,
     /// 每分钟请求数上限（0 = 不限速）
     pub rpm_limit: u32,
+    /// 负载因子（balanced 模式 SWRR 权重，0 视为 10）
+    pub load_factor: u32,
+    /// 凭据创建时间（RFC3339）
+    pub created_at: Option<String>,
+    /// 当前在途请求数
+    pub in_flight: u32,
     /// 当前滑动窗口内已用请求条数（前端展示 "rpm_current / rpm_limit"）
     pub rpm_current: u32,
     /// 是否被禁用
@@ -1141,6 +1161,14 @@ pub struct MultiTokenManager {
     is_multiple_format: AtomicBool,
     /// 负载均衡模式（运行时可修改）
     load_balancing_mode: Mutex<String>,
+    /// 反转优先级（运行时可修改）：true 时 priority 数值越大越优先
+    invert_priority: AtomicBool,
+    /// 代理健康检查后自动轮换凭据代理（运行时可修改）
+    proxy_auto_rotate_enabled: AtomicBool,
+    /// 无可用代理时回退直连（运行时可修改）
+    proxy_direct_fallback_enabled: AtomicBool,
+    /// 分组级调度覆盖（分组名 → 覆盖项），由 GroupManager 同步
+    group_dispatch: Mutex<HashMap<String, GroupDispatchOverride>>,
     /// 代理均衡模式（运行时可修改）
     proxy_balancing_mode: Mutex<String>,
     /// 账号级 429 风控故障转移开关（运行时可修改）
@@ -1153,8 +1181,22 @@ pub struct MultiTokenManager {
     account_throttle_retry_delay_ms: AtomicU64,
     /// 账号级 429 命中计数窗口秒数（运行时可修改）
     account_throttle_hit_window_secs: AtomicU64,
-    /// 规范化后的自定义封禁关键词（小写、去空白、去空串）
-    suspended_ban_keywords: Vec<String>,
+    /// 规范化后的自定义封禁关键词（小写、去空白、去空串，运行时可修改）
+    suspended_ban_keywords: Mutex<Vec<String>>,
+    /// 封禁识别开关（运行时可修改）
+    suspended_detection_enabled: AtomicBool,
+    /// 受控自愈开关（运行时可修改）
+    self_heal_enabled: AtomicBool,
+    /// 同一凭据两次自愈之间的最小间隔秒数（运行时可修改）
+    self_heal_min_interval_secs: AtomicU64,
+    /// 连续自愈最大轮数，0 表示不限（运行时可修改）
+    self_heal_max_consecutive_rounds: AtomicU32,
+    /// 非账号级 429 是否在网关内重试（运行时可修改）
+    model_api_429_retry_enabled: AtomicBool,
+    /// 上游超时（连接、读、总），运行时可修改
+    upstream_timeouts: Mutex<UpstreamTimeouts>,
+    /// 上游超时版本号：每次修改递增，provider 据此丢弃旧的 HTTP Client
+    upstream_timeouts_generation: AtomicU64,
     /// 月度额度重置后自动恢复 QuotaExceeded 凭据（运行时可修改）
     quota_reset_recovery_enabled: AtomicBool,
     /// 工具兼容模式（运行时可通过 Admin API 热切换）
@@ -1358,7 +1400,58 @@ fn is_rpm_exceeded(entry: &CredentialEntry, now: Instant) -> bool {
     rpm_window_count(entry, now) >= limit
 }
 
+/// 该账号还要等多少秒，RPM 窗口内的请求数才会降到上限以下（向上取整，至少 1 秒）。
+/// 未设上限或未打满时返回 None。
+fn rpm_retry_after_secs(entry: &CredentialEntry, now: Instant) -> Option<u64> {
+    let limit = entry.credentials.rpm_limit as usize;
+    if limit == 0 {
+        return None;
+    }
+    let cutoff = now.checked_sub(RPM_WINDOW);
+    let mut fresh: Vec<Instant> = entry
+        .recent_requests
+        .iter()
+        .copied()
+        .filter(|&t| cutoff.map(|c| t > c).unwrap_or(true))
+        .collect();
+    if fresh.len() < limit {
+        return None;
+    }
+    fresh.sort();
+    // 运行时调低上限后窗口里可能多于上限：要等到第 (len - limit + 1) 条过期
+    let pivot = fresh[fresh.len() - limit];
+    let wait = (pivot + RPM_WINDOW).saturating_duration_since(now);
+    Some(
+        wait.as_secs()
+            .saturating_add(u64::from(wait.subsec_nanos() > 0))
+            .max(1),
+    )
+}
+
 /// 规范化自定义封禁关键词：去首尾空白、转小写、丢弃空串和重复项。
+/// 上游 HTTP 超时设置（秒）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpstreamTimeouts {
+    pub connect_secs: u64,
+    pub read_secs: u64,
+    /// 0 表示不设整体超时
+    pub total_secs: u64,
+}
+
+/// 自愈与封禁识别配置快照
+#[derive(Debug, Clone)]
+pub struct SelfHealSettings {
+    pub suspended_detection_enabled: bool,
+    pub suspended_ban_keywords: Vec<String>,
+    pub enabled: bool,
+    pub min_interval_secs: u64,
+    pub max_consecutive_rounds: u32,
+    /// 所有凭据当前的最大连续自愈轮数（只读观测）
+    pub consecutive_rounds: u32,
+    /// 所有凭据累计自愈次数（只读观测）
+    pub total_count: u64,
+}
+
 fn normalize_ban_keywords(keywords: &[String]) -> Vec<String> {
     let mut normalized: Vec<String> = Vec::new();
     for keyword in keywords {
@@ -1395,7 +1488,16 @@ impl MultiTokenManager {
     ) -> anyhow::Result<Self> {
         // 计算当前最大 ID，为没有 ID 的凭据分配新 ID
         let max_existing_id = credentials.iter().filter_map(|c| c.id).max().unwrap_or(0);
-        let mut next_id = max_existing_id + 1;
+        // 离线去重会把被删凭据的最大 ID 写入 `.id-watermark`，避免新凭据复用旧 ID
+        let reserved_id = credentials_path
+            .as_deref()
+            .map(super::credential_dedup::reserved_id)
+            .transpose()?
+            .unwrap_or(0);
+        let mut next_id = max_existing_id
+            .max(reserved_id)
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("凭据 ID 已耗尽"))?;
         let mut has_new_ids = false;
         let mut has_new_machine_ids = false;
         let config_ref = &config;
@@ -1439,6 +1541,7 @@ impl MultiTokenManager {
                     throttled_until: None,
                     rate_limited_until: None,
                     in_flight: 0,
+                    current_weight: 0,
                     recent_requests: VecDeque::new(),
                     account_throttle_hits: 0,
                     account_throttle_window_start: None,
@@ -1485,11 +1588,14 @@ impl MultiTokenManager {
         let initial_id = entries
             .iter()
             .filter(|e| !e.disabled)
-            .min_by_key(|e| e.credentials.priority)
+            .min_by_key(|e| priority_key(e.credentials.priority, config.invert_priority))
             .map(|e| e.id)
             .unwrap_or(0);
 
         let load_balancing_mode = config.load_balancing_mode.clone();
+        let invert_priority = config.invert_priority;
+        let proxy_auto_rotate_enabled = config.proxy_auto_rotate_enabled;
+        let proxy_direct_fallback_enabled = config.proxy_direct_fallback_enabled;
         let proxy_balancing_mode = config.proxy_balancing_mode.clone();
         let throttle_failover = config.account_throttle_failover;
         let throttle_cooldown_secs = config.account_throttle_cooldown_secs;
@@ -1497,6 +1603,16 @@ impl MultiTokenManager {
         let throttle_retry_delay_ms = config.account_throttle_retry_delay_ms;
         let throttle_hit_window_secs = config.account_throttle_hit_window_secs;
         let suspended_ban_keywords = normalize_ban_keywords(&config.suspended_ban_keywords);
+        let suspended_detection_enabled = config.suspended_detection_enabled;
+        let self_heal_enabled = config.self_heal_enabled;
+        let self_heal_min_interval_secs = config.self_heal_min_interval_secs;
+        let self_heal_max_consecutive_rounds = config.self_heal_max_consecutive_rounds;
+        let model_api_429_retry_enabled = config.model_api_429_retry_enabled;
+        let upstream_timeouts = UpstreamTimeouts {
+            connect_secs: config.upstream_connect_timeout_secs,
+            read_secs: config.upstream_read_timeout_secs,
+            total_secs: config.upstream_total_timeout_secs,
+        };
         let quota_reset_recovery_enabled = config.quota_reset_recovery_enabled;
         let tool_compatibility_mode = config.tool_compatibility_mode;
         let retry_mode = config.retry_mode;
@@ -1516,13 +1632,24 @@ impl MultiTokenManager {
             persist_lock: Mutex::new(()),
             is_multiple_format: AtomicBool::new(is_multiple_format),
             load_balancing_mode: Mutex::new(load_balancing_mode),
+            invert_priority: AtomicBool::new(invert_priority),
+            proxy_auto_rotate_enabled: AtomicBool::new(proxy_auto_rotate_enabled),
+            proxy_direct_fallback_enabled: AtomicBool::new(proxy_direct_fallback_enabled),
+            group_dispatch: Mutex::new(HashMap::new()),
             proxy_balancing_mode: Mutex::new(proxy_balancing_mode),
             account_throttle_failover: AtomicBool::new(throttle_failover),
             account_throttle_cooldown_secs: AtomicU64::new(throttle_cooldown_secs),
             account_throttle_min_hits: AtomicU32::new(throttle_min_hits),
             account_throttle_retry_delay_ms: AtomicU64::new(throttle_retry_delay_ms),
             account_throttle_hit_window_secs: AtomicU64::new(throttle_hit_window_secs),
-            suspended_ban_keywords,
+            suspended_ban_keywords: Mutex::new(suspended_ban_keywords),
+            suspended_detection_enabled: AtomicBool::new(suspended_detection_enabled),
+            self_heal_enabled: AtomicBool::new(self_heal_enabled),
+            self_heal_min_interval_secs: AtomicU64::new(self_heal_min_interval_secs),
+            self_heal_max_consecutive_rounds: AtomicU32::new(self_heal_max_consecutive_rounds),
+            model_api_429_retry_enabled: AtomicBool::new(model_api_429_retry_enabled),
+            upstream_timeouts: Mutex::new(upstream_timeouts),
+            upstream_timeouts_generation: AtomicU64::new(0),
             quota_reset_recovery_enabled: AtomicBool::new(quota_reset_recovery_enabled),
             tool_compatibility_mode: Mutex::new(tool_compatibility_mode),
             retry_mode: Mutex::new(retry_mode),
@@ -1659,13 +1786,15 @@ impl MultiTokenManager {
         group: Option<&str>,
         excluded_ids: &HashSet<u64>,
     ) -> Option<(u64, KiroCredentials)> {
-        let entries = self.entries.lock();
+        let (mode, invert) = self.resolve_dispatch(group);
+        let mut entries = self.entries.lock();
         let now = Instant::now();
 
-        // 过滤可用凭据
-        let available: Vec<_> = entries
+        // 过滤可用凭据（记录下标，balanced 需要回写 current_weight）
+        let available: Vec<usize> = entries
             .iter()
-            .filter(|e| {
+            .enumerate()
+            .filter(|(_, e)| {
                 if excluded_ids.contains(&e.id) {
                     return false;
                 }
@@ -1690,23 +1819,58 @@ impl MultiTokenManager {
                 }
                 true
             })
+            .map(|(idx, _)| idx)
             .collect();
 
         if available.is_empty() {
             return None;
         }
 
-        let mode = self.load_balancing_mode.lock().clone();
-        let mode = mode.as_str();
-
-        match mode {
+        match mode.as_str() {
             "balanced" => {
-                // Least-Used 策略：选择成功次数最少的凭据
-                // 平局时按优先级排序（数字越小优先级越高）
-                let entry = available
+                // 并发避让 + 平滑加权轮询（SWRR）：
+                // 1. 只保留在途请求数最少的那批候选，避免把请求压到正忙的账号上；
+                // 2. 在这批候选里按负载因子做平滑加权轮询，长期请求占比与负载因子成正比。
+                let min_in_flight = available
                     .iter()
-                    .min_by_key(|e| (e.success_count, e.credentials.priority))?;
-
+                    .map(|&i| entries[i].in_flight)
+                    .min()
+                    .unwrap_or(0);
+                let candidates: Vec<usize> = available
+                    .into_iter()
+                    .filter(|&i| entries[i].in_flight == min_in_flight)
+                    .collect();
+                let total_weight: i64 = candidates
+                    .iter()
+                    .map(|&i| entries[i].credentials.effective_load_factor() as i64)
+                    .sum();
+                for &i in &candidates {
+                    let w = entries[i].credentials.effective_load_factor() as i64;
+                    entries[i].current_weight += w;
+                }
+                let chosen = candidates.iter().copied().max_by(|&a, &b| {
+                    let ea = &entries[a];
+                    let eb = &entries[b];
+                    ea.current_weight
+                        .cmp(&eb.current_weight)
+                        // 平局：已确认支持该模型者优先
+                        .then_with(|| {
+                            let sa = self.cached_model_support(ea.id, model)
+                                == CachedModelSupport::Confirmed;
+                            let sb = self.cached_model_support(eb.id, model)
+                                == CachedModelSupport::Confirmed;
+                            sa.cmp(&sb)
+                        })
+                        // 再平：优先级高者优先（max_by 取最大，故反向比较）
+                        .then_with(|| {
+                            priority_key(eb.credentials.priority, invert)
+                                .cmp(&priority_key(ea.credentials.priority, invert))
+                        })
+                        // 再平：ID 小者优先
+                        .then_with(|| eb.id.cmp(&ea.id))
+                })?;
+                entries[chosen].current_weight -= total_weight;
+                let entry = &entries[chosen];
                 Some((entry.id, entry.credentials.clone()))
             }
             "least_conn" => {
@@ -1715,16 +1879,197 @@ impl MultiTokenManager {
                 // 平局按优先级（数字小者优先），再平按累计成功数（在空闲均势下更均衡）。
                 let entry = available
                     .iter()
-                    .min_by_key(|e| (e.in_flight, e.credentials.priority, e.success_count))?;
+                    .map(|&i| &entries[i])
+                    .min_by_key(|e| {
+                        (
+                            e.in_flight,
+                            priority_key(e.credentials.priority, invert),
+                            e.success_count,
+                        )
+                    })?;
 
                 Some((entry.id, entry.credentials.clone()))
             }
             _ => {
                 // priority 模式（默认）：选择优先级最高的
-                let entry = available.iter().min_by_key(|e| e.credentials.priority)?;
+                let entry = available
+                    .iter()
+                    .map(|&i| &entries[i])
+                    .min_by_key(|e| priority_key(e.credentials.priority, invert))?;
                 Some((entry.id, entry.credentials.clone()))
             }
         }
+    }
+
+    /// 解析某分组实际生效的调度模式与优先级方向（分组覆盖优先，缺省回退全局）
+    fn resolve_dispatch(&self, group: Option<&str>) -> (String, bool) {
+        let global_mode = self.load_balancing_mode.lock().clone();
+        let global_invert = self.invert_priority.load(Ordering::Relaxed);
+        let Some(name) = group.filter(|g| !g.is_empty()) else {
+            return (global_mode, global_invert);
+        };
+        let overrides = self.group_dispatch.lock();
+        match overrides.get(name) {
+            Some(o) => (
+                o.load_balancing_mode.clone().unwrap_or(global_mode),
+                o.invert_priority.unwrap_or(global_invert),
+            ),
+            None => (global_mode, global_invert),
+        }
+    }
+
+    /// 全量替换分组级调度覆盖（由 Admin 层在启动和分组变更时同步）
+    pub fn set_group_dispatch_overrides(&self, overrides: HashMap<String, GroupDispatchOverride>) {
+        *self.group_dispatch.lock() = overrides
+            .into_iter()
+            .filter(|(_, o)| o.load_balancing_mode.is_some() || o.invert_priority.is_some())
+            .collect();
+    }
+
+    /// 当前全局是否反转优先级
+    pub fn invert_priority(&self) -> bool {
+        self.invert_priority.load(Ordering::Relaxed)
+    }
+
+    /// 设置全局反转优先级并持久化（失败回滚）
+    pub fn set_invert_priority(&self, invert: bool) -> anyhow::Result<()> {
+        let previous = self.invert_priority.swap(invert, Ordering::Relaxed);
+        if previous == invert {
+            return Ok(());
+        }
+        if let Err(err) = self.persist_config_field(|c| c.invert_priority = invert) {
+            self.invert_priority.store(previous, Ordering::Relaxed);
+            return Err(err);
+        }
+        self.select_highest_priority();
+        tracing::info!("反转优先级已设置为: {}", invert);
+        Ok(())
+    }
+
+    /// 代理故障转移配置：(自动轮换, 直连回退)
+    pub fn get_proxy_failover_config(&self) -> (bool, bool) {
+        (
+            self.proxy_auto_rotate_enabled.load(Ordering::Relaxed),
+            self.proxy_direct_fallback_enabled.load(Ordering::Relaxed),
+        )
+    }
+
+    /// 设置代理故障转移配置并持久化（失败回滚）
+    pub fn set_proxy_failover_config(
+        &self,
+        auto_rotate: Option<bool>,
+        direct_fallback: Option<bool>,
+    ) -> anyhow::Result<()> {
+        let previous = self.get_proxy_failover_config();
+        let next = (
+            auto_rotate.unwrap_or(previous.0),
+            direct_fallback.unwrap_or(previous.1),
+        );
+        if next == previous {
+            return Ok(());
+        }
+        self.proxy_auto_rotate_enabled.store(next.0, Ordering::Relaxed);
+        self.proxy_direct_fallback_enabled
+            .store(next.1, Ordering::Relaxed);
+        if let Err(err) = self.persist_config_field(|c| {
+            c.proxy_auto_rotate_enabled = next.0;
+            c.proxy_direct_fallback_enabled = next.1;
+        }) {
+            self.proxy_auto_rotate_enabled
+                .store(previous.0, Ordering::Relaxed);
+            self.proxy_direct_fallback_enabled
+                .store(previous.1, Ordering::Relaxed);
+            return Err(err);
+        }
+        tracing::info!(
+            "代理故障转移配置已更新: autoRotate={}, directFallback={}",
+            next.0,
+            next.1
+        );
+        Ok(())
+    }
+
+    /// 凭据代理快照：(id, 是否禁用, proxy_url, 是否自动分配)
+    pub fn credential_proxy_snapshot(&self) -> Vec<(u64, bool, Option<String>, bool)> {
+        self.entries
+            .lock()
+            .iter()
+            .map(|e| {
+                (
+                    e.id,
+                    e.disabled,
+                    e.credentials.proxy_url.clone(),
+                    e.credentials.proxy_auto_assigned,
+                )
+            })
+            .collect()
+    }
+
+    /// 应用自动轮换结果：写入新代理地址并标记为自动分配，然后持久化。
+    /// `expected` 为生成更新时读取到的旧 proxy_url，若期间被修改则跳过该凭据。
+    pub fn apply_proxy_rotation(
+        &self,
+        updates: &[(u64, Option<String>, String)],
+    ) -> anyhow::Result<usize> {
+        let mut changed = 0usize;
+        {
+            let mut entries = self.entries.lock();
+            for (id, expected, target) in updates {
+                let Some(entry) = entries.iter_mut().find(|e| e.id == *id) else {
+                    continue;
+                };
+                if entry.disabled || &entry.credentials.proxy_url != expected {
+                    continue;
+                }
+                entry.credentials.proxy_url = Some(target.clone());
+                entry.credentials.proxy_username = None;
+                entry.credentials.proxy_password = None;
+                entry.credentials.proxy_auto_assigned = true;
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.persist_credentials()?;
+        }
+        Ok(changed)
+    }
+
+    /// 通用配置字段持久化：重新加载 config.json，修改后写回
+    fn persist_config_field(&self, apply: impl FnOnce(&mut Config)) -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        let config_path = match self.config.config_path() {
+            Some(path) => path.to_path_buf(),
+            None => {
+                tracing::warn!("配置文件路径未知，修改仅在当前进程生效");
+                return Ok(());
+            }
+        };
+        let mut config = Config::load(&config_path)
+            .with_context(|| format!("重新加载配置失败: {}", config_path.display()))?;
+        apply(&mut config);
+        config
+            .save()
+            .with_context(|| format!("持久化配置失败: {}", config_path.display()))?;
+        Ok(())
+    }
+
+    /// 设置凭据负载因子（balanced 模式的 SWRR 权重，0 视为 10）
+    pub fn set_load_factor(&self, id: u64, load_factor: u32) -> anyhow::Result<()> {
+        {
+            let mut entries = self.entries.lock();
+            let entry = entries
+                .iter_mut()
+                .find(|e| e.id == id)
+                .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
+            entry.credentials.load_factor = load_factor;
+            // 权重改变后重置累积值，避免旧权重残留造成短期偏斜
+            for e in entries.iter_mut() {
+                e.current_weight = 0;
+            }
+        }
+        self.persist_credentials()?;
+        Ok(())
     }
 
     pub fn has_available_excluding(
@@ -2017,7 +2362,7 @@ impl MultiTokenManager {
                 pick
             } else {
                 // priority 模式固定 current_id；balanced / least_conn 每次重新选择
-                let re_select_each_request = self.load_balancing_mode.lock().as_str() != "priority";
+                let re_select_each_request = self.resolve_dispatch(group).0.as_str() != "priority";
 
                 // 非 priority 模式：每次请求都重新选择，不固定 current_id
                 // priority 模式：优先使用 current_id 指向的凭据
@@ -2060,6 +2405,13 @@ impl MultiTokenManager {
                         (new_id, new_creds)
                     } else {
                         let entries = self.entries.lock();
+                        // 候选只因 RPM 打满而不可用时回 429 并带 Retry-After，标成本地限流，
+                        // 让调用方和 trace 能与上游 429、凭据耗尽区分开。
+                        if let Some(retry_after) =
+                            self.local_rpm_retry_after(&entries, model, group, excluded_ids)
+                        {
+                            return Err(UpstreamRateLimitError::local_rpm_limit(retry_after).into());
+                        }
                         // 注意：必须在 bail! 之前计算 available_count，
                         // 因为 available_count() 会尝试获取 entries 锁，
                         // 而此时我们已经持有该锁，会导致死锁
@@ -2089,6 +2441,30 @@ impl MultiTokenManager {
                 }
             }
         }
+    }
+
+    /// 其它条件都满足的候选全部被本地 RPM 拦下时，返回最早可重试秒数；
+    /// 只要有一个候选不是因为 RPM 不可用（或根本没有候选），返回 None。
+    fn local_rpm_retry_after(
+        &self,
+        entries: &[CredentialEntry],
+        model: Option<&str>,
+        group: Option<&str>,
+        excluded_ids: &HashSet<u64>,
+    ) -> Option<u64> {
+        let now = Instant::now();
+        let mut earliest: Option<u64> = None;
+        for e in entries.iter().filter(|e| {
+            !excluded_ids.contains(&e.id)
+                && !e.disabled
+                && !e.throttled_until.map(|t| t > now).unwrap_or(false)
+                && !e.rate_limited_until.map(|t| t > now).unwrap_or(false)
+                && self.entry_matches_request(e, model, group)
+        }) {
+            let wait = rpm_retry_after_secs(e, now)?;
+            earliest = Some(earliest.map_or(wait, |w| w.min(wait)));
+        }
+        earliest
     }
 
     /// 获取指定凭据的调用上下文，用于 Admin 显式测试等不参与负载均衡的请求。
@@ -2148,7 +2524,7 @@ impl MultiTokenManager {
         if let Some(best) = entries
             .iter()
             .filter(|e| !e.disabled)
-            .min_by_key(|e| e.credentials.priority)
+            .min_by_key(|e| priority_key(e.credentials.priority, self.invert_priority()))
         {
             if best.id != *current_id {
                 tracing::info!(
@@ -2526,6 +2902,11 @@ impl MultiTokenManager {
     }
 
     /// 标记统计数据已更新，并按 debounce 策略决定是否立即落盘
+    /// 立即落盘统计数据（停机前调用）
+    pub fn flush_stats(&self) {
+        self.save_stats();
+    }
+
     fn save_stats_debounced(&self) {
         self.stats_dirty.store(true, Ordering::Relaxed);
 
@@ -2658,7 +3039,7 @@ impl MultiTokenManager {
                 if let Some(next) = entries
                     .iter()
                     .filter(|e| !e.disabled)
-                    .min_by_key(|e| e.credentials.priority)
+                    .min_by_key(|e| priority_key(e.credentials.priority, self.invert_priority()))
                 {
                     *current_id = next.id;
                     tracing::info!(
@@ -2713,7 +3094,7 @@ impl MultiTokenManager {
             if let Some(next) = entries
                 .iter()
                 .filter(|e| !e.disabled)
-                .min_by_key(|e| e.credentials.priority)
+                .min_by_key(|e| priority_key(e.credentials.priority, self.invert_priority()))
             {
                 *current_id = next.id;
                 tracing::info!(
@@ -2776,7 +3157,7 @@ impl MultiTokenManager {
             if let Some(next) = entries
                 .iter()
                 .filter(|e| !e.disabled)
-                .min_by_key(|e| e.credentials.priority)
+                .min_by_key(|e| priority_key(e.credentials.priority, self.invert_priority()))
             {
                 *current_id = next.id;
                 tracing::info!(
@@ -2824,7 +3205,7 @@ impl MultiTokenManager {
             if let Some(next) = entries
                 .iter()
                 .filter(|e| !e.disabled)
-                .min_by_key(|e| e.credentials.priority)
+                .min_by_key(|e| priority_key(e.credentials.priority, self.invert_priority()))
             {
                 *current_id = next.id;
                 tracing::info!(
@@ -2853,7 +3234,7 @@ impl MultiTokenManager {
         if let Some(next) = entries
             .iter()
             .filter(|e| !e.disabled && e.id != *current_id)
-            .min_by_key(|e| e.credentials.priority)
+            .min_by_key(|e| priority_key(e.credentials.priority, self.invert_priority()))
         {
             *current_id = next.id;
             tracing::info!(
@@ -2911,6 +3292,9 @@ impl MultiTokenManager {
                     id: e.id,
                     priority: e.credentials.priority,
                     rpm_limit: e.credentials.rpm_limit,
+                    load_factor: e.credentials.effective_load_factor(),
+                    created_at: e.credentials.created_at.clone(),
+                    in_flight: e.in_flight,
                     rpm_current: rpm_window_count(e, now),
                     disabled: e.disabled,
                     failure_count: e.failure_count,
@@ -3086,7 +3470,7 @@ impl MultiTokenManager {
                 && let Some(next) = entries
                     .iter()
                     .filter(|e| !e.disabled)
-                    .min_by_key(|e| e.credentials.priority)
+                    .min_by_key(|e| priority_key(e.credentials.priority, self.invert_priority()))
             {
                 *current_id = next.id;
             }
@@ -3101,18 +3485,61 @@ impl MultiTokenManager {
         self.has_available_excluding(model, group, &HashSet::new())
     }
 
+    /// 批量把凭据标记为 Suspended 并持久化（历史日志封号排查用）。
+    /// 已经是 Suspended 的凭据跳过；返回本次新标记的 ID。
+    pub fn batch_mark_suspended(&self, ids: &[u64]) -> anyhow::Result<Vec<u64>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut updated = Vec::new();
+        {
+            let mut entries = self.entries.lock();
+            let mut current_id = self.current_id.lock();
+            let mut switch_needed = false;
+            for &id in ids {
+                if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+                    if entry.disabled && entry.disabled_reason == Some(DisabledReason::Suspended) {
+                        continue;
+                    }
+                    entry.disabled = true;
+                    entry.disabled_reason = Some(DisabledReason::Suspended);
+                    entry.failure_count = MAX_FAILURES_PER_CREDENTIAL;
+                    entry.clear_self_heal_streak();
+                    updated.push(id);
+                    if *current_id == id {
+                        switch_needed = true;
+                    }
+                }
+            }
+            if switch_needed
+                && let Some(next) = entries
+                    .iter()
+                    .filter(|e| !e.disabled)
+                    .min_by_key(|e| (priority_key(e.credentials.priority, self.invert_priority()), e.id))
+            {
+                *current_id = next.id;
+                tracing::info!("封号排查：当前凭据已被封禁，已切换到凭据 #{}", next.id);
+            }
+        }
+        if !updated.is_empty() {
+            self.persist_credentials()?;
+        }
+        Ok(updated)
+    }
+
     /// 是否启用封禁识别。
     pub fn suspended_detection_enabled(&self) -> bool {
-        self.config.suspended_detection_enabled
+        self.suspended_detection_enabled.load(Ordering::Relaxed)
     }
 
     /// 响应体是否命中自定义封禁关键词（大小写不敏感）。
     pub fn matches_suspended_ban_keywords(&self, body: &str) -> bool {
-        if self.suspended_ban_keywords.is_empty() {
+        let keywords = self.suspended_ban_keywords.lock();
+        if keywords.is_empty() {
             return false;
         }
         let lower = body.to_ascii_lowercase();
-        self.suspended_ban_keywords
+        keywords
             .iter()
             .any(|keyword| lower.contains(keyword))
     }
@@ -3128,12 +3555,13 @@ impl MultiTokenManager {
     ///
     /// 返回本次是否恢复了至少一个凭据。
     fn try_self_heal(&self, model: Option<&str>, group: Option<&str>) -> bool {
-        if !self.config.self_heal_enabled {
+        if !self.self_heal_enabled.load(Ordering::Relaxed) {
             tracing::debug!("当前请求没有可用凭据，但自愈已关闭");
             return false;
         }
-        let max_rounds = self.config.self_heal_max_consecutive_rounds;
-        let min_interval = StdDuration::from_secs(self.config.self_heal_min_interval_secs);
+        let max_rounds = self.self_heal_max_consecutive_rounds.load(Ordering::Relaxed);
+        let min_interval =
+            StdDuration::from_secs(self.self_heal_min_interval_secs.load(Ordering::Relaxed));
         let now = Instant::now();
         let mut recovered = Vec::new();
         let mut blocked = Vec::new();
@@ -3273,7 +3701,7 @@ impl MultiTokenManager {
                         && cooldown_remaining_ms(e.throttled_until, now).is_none()
                         && cooldown_remaining_ms(e.rate_limited_until, now).is_none()
                 })
-                .min_by_key(|e| e.credentials.priority)
+                .min_by_key(|e| priority_key(e.credentials.priority, self.invert_priority()))
         {
             *self.current_id.lock() = next.id;
         }
@@ -3918,6 +4346,13 @@ impl MultiTokenManager {
         validated_cred.id = Some(new_id);
         validated_cred.priority = new_cred.priority;
         validated_cred.rpm_limit = new_cred.rpm_limit;
+        validated_cred.load_factor = new_cred.load_factor;
+        if validated_cred.created_at.is_none() {
+            validated_cred.created_at = new_cred
+                .created_at
+                .clone()
+                .or_else(|| Some(Utc::now().to_rfc3339()));
+        }
         validated_cred.auth_method = new_cred.auth_method.as_deref().map(|m| {
             crate::kiro::model::credentials::canonicalize_auth_method_value(m).to_string()
         });
@@ -4002,6 +4437,7 @@ impl MultiTokenManager {
                 throttled_until: None,
                 rate_limited_until: None,
                 in_flight: 0,
+                current_weight: 0,
                 recent_requests: VecDeque::new(),
                 account_throttle_hits: 0,
                 account_throttle_window_start: None,
@@ -4046,6 +4482,8 @@ impl MultiTokenManager {
             }
             if let Some(v) = proxy_url {
                 entry.credentials.proxy_url = v.filter(|s| !s.is_empty());
+                // 手动修改代理后不再视为自动轮换结果
+                entry.credentials.proxy_auto_assigned = false;
             }
             if let Some(v) = proxy_username {
                 entry.credentials.proxy_username = v.filter(|s| !s.is_empty());
@@ -4593,7 +5031,212 @@ impl MultiTokenManager {
 
     /// 非账号级 429 是否在网关内重试。
     pub fn model_api_429_retry_enabled(&self) -> bool {
-        self.config.model_api_429_retry_enabled
+        self.model_api_429_retry_enabled.load(Ordering::Relaxed)
+    }
+
+    /// 热切换非账号级 429 网关内重试开关，并持久化到 config.json（Admin API）。
+    pub fn set_model_api_429_retry_enabled(&self, enabled: bool) -> anyhow::Result<()> {
+        let previous = self
+            .model_api_429_retry_enabled
+            .swap(enabled, Ordering::Relaxed);
+        if let Err(err) = self.persist_config("容量类 429 重试配置", |config| {
+            config.model_api_429_retry_enabled = enabled;
+        }) {
+            self.model_api_429_retry_enabled
+                .store(previous, Ordering::Relaxed);
+            return Err(err);
+        }
+        tracing::info!("容量类 429 网关内重试已更新: enabled={}", enabled);
+        Ok(())
+    }
+
+    /// 当前上游超时设置
+    pub fn upstream_timeouts(&self) -> UpstreamTimeouts {
+        *self.upstream_timeouts.lock()
+    }
+
+    /// 上游超时版本号（每次修改递增）
+    pub fn upstream_timeouts_generation(&self) -> u64 {
+        self.upstream_timeouts_generation.load(Ordering::Acquire)
+    }
+
+    /// 更新上游超时并持久化（Admin API）。`None` 表示不修改。
+    ///
+    /// 范围：连接 1..=300 秒，读取 1..=3600 秒，总时长 0（不限）或 10..=86400 秒。
+    /// 新值只作用于之后新建的 HTTP Client；provider 发现版本号变化后会重建 Client，
+    /// 正在进行中的请求不受影响。
+    pub fn set_upstream_timeouts(
+        &self,
+        connect_secs: Option<u64>,
+        read_secs: Option<u64>,
+        total_secs: Option<u64>,
+    ) -> anyhow::Result<UpstreamTimeouts> {
+        if let Some(v) = connect_secs
+            && !(1..=300).contains(&v)
+        {
+            anyhow::bail!("connectTimeoutSecs 必须在 1..=300 之间");
+        }
+        if let Some(v) = read_secs
+            && !(1..=3600).contains(&v)
+        {
+            anyhow::bail!("readTimeoutSecs 必须在 1..=3600 之间");
+        }
+        if let Some(v) = total_secs
+            && v != 0
+            && !(10..=86400).contains(&v)
+        {
+            anyhow::bail!("totalTimeoutSecs 必须为 0（不限）或在 10..=86400 之间");
+        }
+        let mut guard = self.upstream_timeouts.lock();
+        let previous = *guard;
+        let next = UpstreamTimeouts {
+            connect_secs: connect_secs.unwrap_or(previous.connect_secs),
+            read_secs: read_secs.unwrap_or(previous.read_secs),
+            total_secs: total_secs.unwrap_or(previous.total_secs),
+        };
+        if next == previous {
+            return Ok(next);
+        }
+        self.persist_config("上游超时配置", |config| {
+            config.upstream_connect_timeout_secs = next.connect_secs;
+            config.upstream_read_timeout_secs = next.read_secs;
+            config.upstream_total_timeout_secs = next.total_secs;
+        })?;
+        *guard = next;
+        self.upstream_timeouts_generation
+            .fetch_add(1, Ordering::AcqRel);
+        tracing::info!(
+            "上游超时已更新: connect={}s, read={}s, total={}s",
+            next.connect_secs,
+            next.read_secs,
+            next.total_secs
+        );
+        Ok(next)
+    }
+
+    /// 自愈与封禁识别配置快照（Admin API）
+    pub fn self_heal_settings(&self) -> SelfHealSettings {
+        let (max_rounds_observed, total_count) = {
+            let entries = self.entries.lock();
+            (
+                entries
+                    .iter()
+                    .map(|e| e.self_heal_consecutive_rounds)
+                    .max()
+                    .unwrap_or(0),
+                entries.iter().map(|e| e.self_heal_total_count).sum(),
+            )
+        };
+        SelfHealSettings {
+            suspended_detection_enabled: self.suspended_detection_enabled(),
+            suspended_ban_keywords: self.suspended_ban_keywords.lock().clone(),
+            enabled: self.self_heal_enabled.load(Ordering::Relaxed),
+            min_interval_secs: self.self_heal_min_interval_secs.load(Ordering::Relaxed),
+            max_consecutive_rounds: self.self_heal_max_consecutive_rounds.load(Ordering::Relaxed),
+            consecutive_rounds: max_rounds_observed,
+            total_count,
+        }
+    }
+
+    /// 更新自愈与封禁识别配置并持久化（Admin API）。`None` 表示不修改。
+    ///
+    /// 范围：最小间隔 0..=86400 秒，连续轮数 0..=1000（0 表示不限），关键词最多 100 条、
+    /// 单条不超过 200 字符。持久化失败时回滚内存值。
+    pub fn set_self_heal_config(
+        &self,
+        suspended_detection_enabled: Option<bool>,
+        suspended_ban_keywords: Option<Vec<String>>,
+        enabled: Option<bool>,
+        min_interval_secs: Option<u64>,
+        max_consecutive_rounds: Option<u32>,
+    ) -> anyhow::Result<()> {
+        if let Some(v) = min_interval_secs
+            && v > 86400
+        {
+            anyhow::bail!("minIntervalSecs 必须在 0..=86400 之间");
+        }
+        if let Some(v) = max_consecutive_rounds
+            && v > 1000
+        {
+            anyhow::bail!("maxConsecutiveRounds 必须在 0..=1000 之间");
+        }
+        let keywords = match suspended_ban_keywords {
+            Some(list) => {
+                if list.len() > 100 {
+                    anyhow::bail!("suspendedBanKeywords 最多 100 条");
+                }
+                if list.iter().any(|k| k.trim().chars().count() > 200) {
+                    anyhow::bail!("单个封禁关键词不能超过 200 个字符");
+                }
+                Some(normalize_ban_keywords(&list))
+            }
+            None => None,
+        };
+
+        let prev_detection = self.suspended_detection_enabled.load(Ordering::Relaxed);
+        let prev_keywords = self.suspended_ban_keywords.lock().clone();
+        let prev_enabled = self.self_heal_enabled.load(Ordering::Relaxed);
+        let prev_interval = self.self_heal_min_interval_secs.load(Ordering::Relaxed);
+        let prev_rounds = self.self_heal_max_consecutive_rounds.load(Ordering::Relaxed);
+
+        let next_detection = suspended_detection_enabled.unwrap_or(prev_detection);
+        let next_keywords = keywords.unwrap_or_else(|| prev_keywords.clone());
+        let next_enabled = enabled.unwrap_or(prev_enabled);
+        let next_interval = min_interval_secs.unwrap_or(prev_interval);
+        let next_rounds = max_consecutive_rounds.unwrap_or(prev_rounds);
+
+        self.suspended_detection_enabled
+            .store(next_detection, Ordering::Relaxed);
+        *self.suspended_ban_keywords.lock() = next_keywords.clone();
+        self.self_heal_enabled.store(next_enabled, Ordering::Relaxed);
+        self.self_heal_min_interval_secs
+            .store(next_interval, Ordering::Relaxed);
+        self.self_heal_max_consecutive_rounds
+            .store(next_rounds, Ordering::Relaxed);
+
+        let persisted = self.persist_config("自愈与封禁识别配置", |config| {
+            config.suspended_detection_enabled = next_detection;
+            config.suspended_ban_keywords = next_keywords.clone();
+            config.self_heal_enabled = next_enabled;
+            config.self_heal_min_interval_secs = next_interval;
+            config.self_heal_max_consecutive_rounds = next_rounds;
+        });
+        if let Err(err) = persisted {
+            self.suspended_detection_enabled
+                .store(prev_detection, Ordering::Relaxed);
+            *self.suspended_ban_keywords.lock() = prev_keywords;
+            self.self_heal_enabled.store(prev_enabled, Ordering::Relaxed);
+            self.self_heal_min_interval_secs
+                .store(prev_interval, Ordering::Relaxed);
+            self.self_heal_max_consecutive_rounds
+                .store(prev_rounds, Ordering::Relaxed);
+            return Err(err);
+        }
+        tracing::info!(
+            "自愈与封禁识别配置已更新: detection={}, keywords={}, self_heal={}, interval={}s, max_rounds={}",
+            next_detection,
+            next_keywords.len(),
+            next_enabled,
+            next_interval,
+            next_rounds
+        );
+        Ok(())
+    }
+
+    /// 重新加载 config.json，应用修改后保存。配置路径未知时只在当前进程生效。
+    fn persist_config(&self, what: &str, apply: impl FnOnce(&mut Config)) -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        let Some(config_path) = self.config.config_path() else {
+            tracing::warn!("配置文件路径未知，{}仅在当前进程生效", what);
+            return Ok(());
+        };
+        let mut config = Config::load(config_path)
+            .with_context(|| format!("重新加载配置失败: {}", config_path.display()))?;
+        apply(&mut config);
+        config
+            .save()
+            .with_context(|| format!("持久化{}失败: {}", what, config_path.display()))
     }
 
     /// 设置账号级风控配置（Admin API）
@@ -5369,6 +6012,49 @@ mod tests {
             // 过期 3 个被 pop，剩 2 旧窗口内 + 1 新 = 3
             assert_eq!(e.recent_requests.len(), 3);
         }
+    }
+
+    #[tokio::test]
+    async fn test_local_rpm_limit_is_reported_apart_from_exhaustion() {
+        let mut a = grouped_cred("a", &[]);
+        a.rpm_limit = 1;
+        let mut b = grouped_cred("b", &[]);
+        b.rpm_limit = 2;
+        let manager =
+            MultiTokenManager::new(Config::default(), vec![a, b], None, None, false).unwrap();
+        let now = Instant::now();
+        {
+            let mut entries = manager.entries.lock();
+            entries[0]
+                .recent_requests
+                .push_back(now - StdDuration::from_secs(50));
+            entries[1]
+                .recent_requests
+                .push_back(now - StdDuration::from_secs(20));
+            entries[1]
+                .recent_requests
+                .push_back(now - StdDuration::from_secs(10));
+        }
+
+        let Err(err) = manager.acquire_context(None, None).await else {
+            panic!("RPM 打满时不应选出凭据");
+        };
+        let rate_limit = err
+            .downcast_ref::<UpstreamRateLimitError>()
+            .expect("RPM 打满应回本地限流错误");
+        assert!(rate_limit.is_local(), "网关自己的 RPM 限流不能记成上游限流");
+        // #1 约 10 秒后可用，#2 约 40 秒后可用，取较早者
+        let secs: u64 = rate_limit.retry_after().unwrap().parse().unwrap();
+        assert!((9..=11).contains(&secs), "retry_after={secs}");
+
+        // 有凭据是被禁用（而非 RPM）挡住时，仍按凭据耗尽处理
+        manager.entries.lock()[0].disabled = true;
+        manager.entries.lock()[1].recent_requests.clear();
+        manager.entries.lock()[1].disabled = true;
+        let Err(err) = manager.acquire_context(None, None).await else {
+            panic!("全部禁用时不应选出凭据");
+        };
+        assert!(err.downcast_ref::<UpstreamRateLimitError>().is_none());
     }
 
     #[test]
@@ -6738,18 +7424,117 @@ mod tests {
         )
         .unwrap();
 
-        // 让 A(id1) 成功若干次 → balanced 应转向 success_count 更小的 B(id2)
-        manager.report_success(1);
-        manager.report_success(1);
-        let pick = manager.select_next_credential(None, Some("g1"));
-        assert_eq!(
-            pick.map(|(id, _)| id),
-            Some(2),
-            "balanced 应在 g1 内选 success_count 最小的 B"
-        );
-        // g2 不受 g1 计数影响，仍只会选到 C(id3)
+        // SWRR：同权重下 g1 内 A、B 交替
+        let picks: Vec<u64> = (0..4)
+            .filter_map(|_| manager.select_next_credential(None, Some("g1")).map(|(id, _)| id))
+            .collect();
+        assert_eq!(picks, vec![1, 2, 1, 2]);
+        // g2 不受 g1 影响，仍只会选到 C(id3)
         let pick_g2 = manager.select_next_credential(None, Some("g2"));
         assert_eq!(pick_g2.map(|(id, _)| id), Some(3));
+    }
+
+    #[test]
+    fn test_balanced_swrr_follows_load_factor() {
+        let mut config = Config::default();
+        config.load_balancing_mode = "balanced".to_string();
+        let mut a = grouped_cred("a", &[]);
+        a.load_factor = 30;
+        let mut b = grouped_cred("b", &[]);
+        b.load_factor = 10;
+        let manager = MultiTokenManager::new(config, vec![a, b], None, None, false).unwrap();
+
+        let picks: Vec<u64> = (0..8)
+            .filter_map(|_| manager.select_next_credential(None, None).map(|(id, _)| id))
+            .collect();
+        assert_eq!(picks.iter().filter(|&&id| id == 1).count(), 6);
+        assert_eq!(picks.iter().filter(|&&id| id == 2).count(), 2);
+        // 平滑：B 不会被连续选中
+        assert!(!picks.windows(2).any(|w| w[0] == 2 && w[1] == 2));
+    }
+
+    #[test]
+    fn test_balanced_avoids_busy_credentials() {
+        let mut config = Config::default();
+        config.load_balancing_mode = "balanced".to_string();
+        let mut a = grouped_cred("a", &[]);
+        a.load_factor = 100;
+        let manager = MultiTokenManager::new(
+            config,
+            vec![a, grouped_cred("b", &[])],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        // A 权重高但有在途请求时，先避让到空闲的 B
+        manager.inc_in_flight(1);
+        for _ in 0..3 {
+            assert_eq!(
+                manager.select_next_credential(None, None).map(|(id, _)| id),
+                Some(2)
+            );
+        }
+    }
+
+    #[test]
+    fn test_invert_priority_and_group_override() {
+        let mut config = Config::default();
+        config.load_balancing_mode = "priority".to_string();
+        let mut a = grouped_cred("a", &["g1"]);
+        a.priority = 1;
+        let mut b = grouped_cred("b", &["g1"]);
+        b.priority = 5;
+        let manager = MultiTokenManager::new(config, vec![a, b], None, None, false).unwrap();
+
+        assert_eq!(
+            manager.select_next_credential(None, None).map(|(id, _)| id),
+            Some(1)
+        );
+        manager.set_invert_priority(true).unwrap();
+        assert_eq!(
+            manager.select_next_credential(None, None).map(|(id, _)| id),
+            Some(2),
+            "反转后 priority 数值大者优先"
+        );
+
+        // 分组覆盖：g1 不反转，全局反转不影响 g1
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            "g1".to_string(),
+            GroupDispatchOverride {
+                load_balancing_mode: None,
+                invert_priority: Some(false),
+            },
+        );
+        manager.set_group_dispatch_overrides(overrides);
+        assert_eq!(
+            manager
+                .select_next_credential(None, Some("g1"))
+                .map(|(id, _)| id),
+            Some(1)
+        );
+        assert_eq!(
+            manager.resolve_dispatch(Some("g1")),
+            ("priority".to_string(), false)
+        );
+        assert_eq!(
+            manager.resolve_dispatch(Some("other")),
+            ("priority".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn test_load_factor_serde_aliases() {
+        let c: KiroCredentials = serde_json::from_str(r#"{"weight":25}"#).unwrap();
+        assert_eq!(c.load_factor, 25);
+        let c: KiroCredentials = serde_json::from_str(r#"{"loadFactor":7}"#).unwrap();
+        assert_eq!(c.load_factor, 7);
+        let c: KiroCredentials = serde_json::from_str("{}").unwrap();
+        assert_eq!(c.load_factor, 10);
+        let v = serde_json::to_value(&c).unwrap();
+        assert!(v.get("loadFactor").is_none(), "默认值不写入文件");
+        assert_eq!(KiroCredentials::default().effective_load_factor(), 10);
     }
 
     #[tokio::test]
@@ -6933,10 +7718,60 @@ mod tests {
             serde_json::json!({"suspendedBanKeywords": ["  Account Banned ", "", "account banned"]}),
             &[1],
         );
-        assert_eq!(manager.suspended_ban_keywords, vec!["account banned".to_string()]);
+        assert_eq!(*manager.suspended_ban_keywords.lock(), vec!["account banned".to_string()]);
         assert!(manager.matches_suspended_ban_keywords("Your ACCOUNT BANNED today"));
         assert!(!manager.matches_suspended_ban_keywords("rate limited"));
         assert!(!manager_with_config(serde_json::json!({}), &[1]).matches_suspended_ban_keywords("anything"));
+    }
+
+    #[test]
+    fn self_heal_config_hot_switch_validates_and_applies() {
+        let manager = manager_with_config(serde_json::json!({}), &[1]);
+        assert!(manager.set_self_heal_config(None, None, None, Some(86401), None).is_err());
+        assert!(manager.set_self_heal_config(None, None, None, None, Some(1001)).is_err());
+        manager
+            .set_self_heal_config(
+                Some(false),
+                Some(vec![" Banned ".to_string(), "banned".to_string()]),
+                Some(false),
+                Some(10),
+                Some(3),
+            )
+            .unwrap();
+        let settings = manager.self_heal_settings();
+        assert!(!settings.suspended_detection_enabled);
+        assert_eq!(settings.suspended_ban_keywords, vec!["banned".to_string()]);
+        assert!(!settings.enabled);
+        assert_eq!(settings.min_interval_secs, 10);
+        assert_eq!(settings.max_consecutive_rounds, 3);
+        assert!(manager.matches_suspended_ban_keywords("you are BANNED"));
+        // 自愈关闭后不再恢复 TooManyFailures 凭据
+        disable_for_failures(&manager, 1);
+        assert!(!manager.try_self_heal(None, None));
+    }
+
+    #[test]
+    fn upstream_timeouts_validate_and_bump_generation() {
+        let manager = manager_with_config(serde_json::json!({}), &[1]);
+        let gen0 = manager.upstream_timeouts_generation();
+        assert!(manager.set_upstream_timeouts(Some(0), None, None).is_err());
+        assert!(manager.set_upstream_timeouts(None, Some(3601), None).is_err());
+        assert!(manager.set_upstream_timeouts(None, None, Some(5)).is_err());
+        assert_eq!(manager.upstream_timeouts_generation(), gen0);
+        let next = manager.set_upstream_timeouts(Some(5), Some(60), Some(0)).unwrap();
+        assert_eq!(next, UpstreamTimeouts { connect_secs: 5, read_secs: 60, total_secs: 0 });
+        assert_eq!(manager.upstream_timeouts_generation(), gen0 + 1);
+        // 值不变时不递增
+        manager.set_upstream_timeouts(Some(5), None, None).unwrap();
+        assert_eq!(manager.upstream_timeouts_generation(), gen0 + 1);
+    }
+
+    #[test]
+    fn model_api_429_retry_hot_switch() {
+        let manager = manager_with_config(serde_json::json!({}), &[1]);
+        assert!(manager.model_api_429_retry_enabled());
+        manager.set_model_api_429_retry_enabled(false).unwrap();
+        assert!(!manager.model_api_429_retry_enabled());
     }
 
     /// priority 模式的管理器：凭据 id 即优先级，便于断言选号结果

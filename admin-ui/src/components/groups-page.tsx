@@ -14,6 +14,10 @@ import {
   useGroups, useCreateGroup, useUpdateGroup, useDeleteGroup,
 } from '@/hooks/use-groups'
 import { useConfirm } from '@/components/ui/confirm-dialog'
+import {
+  Select, SelectTrigger, SelectValue, SelectContent, SelectItem,
+} from '@/components/ui/select'
+import { LB_LABEL, type LoadBalancingMode } from '@/api/credentials'
 import { extractErrorMessage } from '@/lib/utils'
 import type { GroupItem } from '@/types/api'
 
@@ -41,6 +45,9 @@ export function GroupsPage() {
   const [editTarget, setEditTarget] = useState<GroupItem | null>(null)
   const [editNewName, setEditNewName] = useState('')
   const [editDesc, setEditDesc] = useState('')
+  /** 'inherit' 表示继承全局 */
+  const [editMode, setEditMode] = useState<string>('inherit')
+  const [editInvert, setEditInvert] = useState<string>('inherit')
 
   const groups = data?.groups ?? []
 
@@ -72,6 +79,8 @@ export function GroupsPage() {
     setEditTarget(g)
     setEditNewName(g.name)
     setEditDesc(g.description ?? '')
+    setEditMode(g.loadBalancingMode ?? 'inherit')
+    setEditInvert(g.invertPriority === undefined ? 'inherit' : g.invertPriority ? 'desc' : 'asc')
     setEditOpen(true)
   }
 
@@ -88,10 +97,16 @@ export function GroupsPage() {
         req: {
           newName: newName !== editTarget.name ? newName : undefined,
           description: editDesc, // 空字符串 → 后端清空
+          ...(editMode === 'inherit'
+            ? { resetLoadBalancingMode: true }
+            : { loadBalancingMode: editMode as LoadBalancingMode }),
+          ...(editInvert === 'inherit'
+            ? { resetInvertPriority: true }
+            : { invertPriority: editInvert === 'desc' }),
         },
       })
       const renamed = newName !== editTarget.name
-      toast.success(renamed ? `已改名：${editTarget.name} → ${newName}` : '备注已更新')
+      toast.success(renamed ? `已改名：${editTarget.name} → ${newName}` : '分组已更新')
       setEditOpen(false)
     } catch (e) {
       toast.error(extractErrorMessage(e))
@@ -202,6 +217,16 @@ export function GroupsPage() {
                     <KeyRound className="h-3 w-3" />
                     {g.clientKeyCount} Key
                   </Badge>
+                  {g.loadBalancingMode && (
+                    <Badge variant="outline" title="分组级负载均衡模式覆盖">
+                      {LB_LABEL[g.loadBalancingMode]}
+                    </Badge>
+                  )}
+                  {g.invertPriority !== undefined && (
+                    <Badge variant="outline" title="分组级优先级方向覆盖">
+                      {g.invertPriority ? '数值大者优先' : '数值小者优先'}
+                    </Badge>
+                  )}
                 </div>
 
                 <p className="text-[11px] text-muted-foreground">
@@ -281,6 +306,34 @@ export function GroupsPage() {
                 disabled={updateGroup.isPending}
               />
             </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-sm font-medium">负载均衡模式</label>
+                <Select value={editMode} onValueChange={setEditMode} disabled={updateGroup.isPending}>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="inherit">继承全局</SelectItem>
+                    <SelectItem value="priority">{LB_LABEL.priority}</SelectItem>
+                    <SelectItem value="balanced">{LB_LABEL.balanced}</SelectItem>
+                    <SelectItem value="least_conn">{LB_LABEL.least_conn}</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-sm font-medium">优先级方向</label>
+                <Select value={editInvert} onValueChange={setEditInvert} disabled={updateGroup.isPending}>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="inherit">继承全局</SelectItem>
+                    <SelectItem value="asc">数值小者优先</SelectItem>
+                    <SelectItem value="desc">数值大者优先</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              只对绑定到该分组的客户端 Key 生效；未绑定分组的请求使用全局设置。
+            </p>
             {editTarget && (editTarget.credentialCount > 0 || editTarget.clientKeyCount > 0) && (
               <p className="text-xs text-amber-600">
                 当前被 {editTarget.credentialCount} 凭据 + {editTarget.clientKeyCount} 客户端 Key 引用，改名会自动同步。

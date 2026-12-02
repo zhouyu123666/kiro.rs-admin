@@ -44,6 +44,8 @@ import type { CredentialStatusItem, BalanceResponse } from "@/types/api";
 import {
   credentialDisplayName,
   maskProxyUrl,
+  maskProxyFully,
+  maskText,
   extractErrorMessage,
   overageFailureMessage,
 } from "@/lib/utils";
@@ -81,6 +83,16 @@ interface CredentialCardProps {
   onTestResponse?: (id: number) => void;
   /** 隐私模式：隐藏完整邮箱 */
   privacyMode?: boolean;
+  /** 活跃度：今日已完成请求数 / 最近 60 秒已完成请求数 */
+  activity?: { todayCalls: number; rpm: number };
+  /** 近 24 小时缓存指标 */
+  cache24h?: { cacheReadTokens: number; cacheHitRate: number };
+}
+
+function formatCompact(n: number): string {
+  if (n >= 1_000_000) return (n / 1_000_000).toFixed(2) + "M";
+  if (n >= 1_000) return (n / 1_000).toFixed(1) + "K";
+  return String(n);
 }
 
 function formatLastUsed(lastUsedAt: string | null): string {
@@ -119,12 +131,15 @@ function formatThrottleCountdown(secs: number): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
 
-function formatProxyCandidates(raw?: string): string[] {
+function formatProxyCandidates(raw: string | undefined, privacyMode: boolean): string[] {
   return (raw ?? "")
     .split(/[,;\s]+/)
     .map((item) => item.trim())
     .filter(Boolean)
-    .map((item) => (item.toLowerCase() === "direct" ? "direct" : maskProxyUrl(item)));
+    .map((item) => {
+      if (item.toLowerCase() === "direct") return "direct";
+      return privacyMode ? maskProxyFully(item) : maskProxyUrl(item);
+    });
 }
 
 /**
@@ -218,6 +233,8 @@ export function CredentialCard({
   view = "card",
   onTestResponse,
   privacyMode = true,
+  activity,
+  cache24h,
 }: CredentialCardProps) {
   const [editingPriority, setEditingPriority] = useState(false);
   const [priorityValue, setPriorityValue] = useState(
@@ -481,14 +498,14 @@ export function CredentialCard({
       )}
       {/* 账号所属分组 */}
       {(credential.groups ?? []).map((g) => (
-        <Badge key={g} variant="outline" title="账号分组">
-          {g}
+        <Badge key={g} variant="outline" title={privacyMode ? "账号分组（隐私模式已打码）" : "账号分组"}>
+          {privacyMode ? maskText(g) : g}
         </Badge>
       ))}
       {/* 账号来源渠道 */}
       {credential.sourceChannel && (
-        <Badge variant="outline" title="账号来源渠道">
-          来源: {credential.sourceChannel}
+        <Badge variant="outline" title={privacyMode ? "账号来源渠道（隐私模式已打码）" : "账号来源渠道"}>
+          来源: {privacyMode ? maskText(credential.sourceChannel) : credential.sourceChannel}
         </Badge>
       )}
     </>
@@ -763,6 +780,24 @@ export function CredentialCard({
             {credential.successCount}
             <RotateCcw className="h-3 w-3 opacity-70" />
           </button>
+        </div>
+
+        <div className="w-16 text-center" title="今日已完成请求 / 最近 60 秒已完成请求">
+          <div className="text-[10px] uppercase tracking-wider text-muted-foreground">
+            今日
+          </div>
+          <div className="mt-0.5 text-sm font-medium tabular-nums text-muted-foreground">
+            {activity ? `${activity.todayCalls}/${activity.rpm}` : "-"}
+          </div>
+        </div>
+
+        <div className="w-16 text-center" title="近 24 小时缓存命中率">
+          <div className="text-[10px] uppercase tracking-wider text-muted-foreground">
+            缓存
+          </div>
+          <div className="mt-0.5 text-sm font-medium tabular-nums text-muted-foreground">
+            {cache24h ? `${(cache24h.cacheHitRate * 100).toFixed(0)}%` : "-"}
+          </div>
         </div>
 
         <div className="w-16 text-center">
@@ -1041,17 +1076,55 @@ export function CredentialCard({
                   : `${credential.rpmCurrent ?? 0} / ${credential.rpmLimit ?? 10}`}
               </dd>
             </div>
+            <div className="flex min-w-0 items-center justify-between gap-2">
+              <dt className="shrink-0 text-muted-foreground" title="今日已完成请求 / 最近 60 秒已完成请求">
+                今日 / 近 1 分钟
+              </dt>
+              <dd className="min-w-0 truncate text-right font-medium tabular-nums">
+                {activity ? `${activity.todayCalls} / ${activity.rpm}` : "-"}
+              </dd>
+            </div>
+            <div className="flex min-w-0 items-center justify-between gap-2">
+              <dt className="shrink-0 text-muted-foreground" title="近 24 小时：cacheRead / (input + cacheCreation + cacheRead)">
+                24h 缓存命中
+              </dt>
+              <dd className="min-w-0 truncate text-right font-medium tabular-nums">
+                {cache24h
+                  ? `${(cache24h.cacheHitRate * 100).toFixed(1)}% · ${formatCompact(cache24h.cacheReadTokens)}`
+                  : "-"}
+              </dd>
+            </div>
+            <div className="flex min-w-0 items-center justify-between gap-2">
+              <dt className="shrink-0 text-muted-foreground">负载因子</dt>
+              <dd className="min-w-0 truncate text-right font-medium tabular-nums">
+                {credential.loadFactor ?? 10}
+              </dd>
+            </div>
+            <div className="flex min-w-0 items-center justify-between gap-2">
+              <dt className="shrink-0 text-muted-foreground">在途请求</dt>
+              <dd className="min-w-0 truncate text-right font-medium tabular-nums">
+                {credential.inFlight ?? 0}
+              </dd>
+            </div>
             <div className="flex min-w-0 items-center justify-between gap-2 border-t border-border/50 pt-2 min-[420px]:col-span-2">
               <dt className="shrink-0 text-muted-foreground">最后调用</dt>
               <dd className="min-w-0 truncate text-right font-medium">
                 {formatLastUsed(credential.lastUsedAt)}
               </dd>
             </div>
+            {credential.createdAt && (
+              <div className="flex min-w-0 items-center justify-between gap-2 min-[420px]:col-span-2">
+                <dt className="shrink-0 text-muted-foreground">加入时间</dt>
+                <dd className="min-w-0 truncate text-right font-medium">
+                  {new Date(credential.createdAt).toLocaleString()}
+                </dd>
+              </div>
+            )}
             {credential.maskedApiKey && (
               <div className="flex min-w-0 items-center justify-between gap-2 min-[420px]:col-span-2">
                 <dt className="shrink-0 text-muted-foreground">API Key</dt>
                 <dd className="min-w-0 truncate text-right font-mono text-xs">
-                  {credential.maskedApiKey}
+                  {privacyMode ? "********" : credential.maskedApiKey}
                 </dd>
               </div>
             )}
@@ -1059,7 +1132,7 @@ export function CredentialCard({
               <div className="flex min-w-0 items-center justify-between gap-2 min-[420px]:col-span-2">
                 <dt className="shrink-0 text-muted-foreground">代理</dt>
                 <dd className="flex min-w-0 flex-wrap justify-end gap-1 text-right font-mono text-xs">
-                  {formatProxyCandidates(credential.proxyUrl).map((proxy, index) => (
+                  {formatProxyCandidates(credential.proxyUrl, privacyMode).map((proxy, index) => (
                     <span key={`${proxy}-${index}`} className="max-w-full truncate rounded bg-secondary px-1.5 py-0.5">
                       {proxy}
                     </span>

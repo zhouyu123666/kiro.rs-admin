@@ -16,11 +16,11 @@ import {
 import {
   useClientKeys, useCreateClientKey, useDeleteClientKey,
   useSetClientKeyDisabled, useResetClientKeyStats, useUpdateClientKey,
-  useRotateClientKey,
+  useRotateClientKey, useSetClientKeyMaxCredits,
 } from '@/hooks/use-client-keys'
 import { useGroupOptions } from '@/hooks/use-groups'
 import { GroupSingleSelect } from '@/components/group-select'
-import type { ClientKeyItem, CreateClientKeyResponse } from '@/types/api'
+import type { BillingMode, ClientKeyItem, CreateClientKeyResponse } from '@/types/api'
 import { extractErrorMessage } from '@/lib/utils'
 import { useConfirm } from '@/components/ui/confirm-dialog'
 
@@ -40,6 +40,85 @@ function formatRelative(ts?: string): string {
   return `${Math.floor(diff / 86400_000)} 天前`
 }
 
+/** 解析限额输入：空串 = 不限（null）；非法返回 undefined */
+function parseLimit(raw: string, integer: boolean): number | null | undefined {
+  const t = raw.trim()
+  if (!t) return null
+  const n = Number(t)
+  if (!Number.isFinite(n) || n < 0) return undefined
+  if (integer && !Number.isInteger(n)) return undefined
+  return n
+}
+
+function LimitFields({
+  mode, onModeChange, maxCredits, onMaxCreditsChange, maxCalls, onMaxCallsChange, disabled,
+}: {
+  mode: BillingMode
+  onModeChange: (m: BillingMode) => void
+  maxCredits: string
+  onMaxCreditsChange: (v: string) => void
+  maxCalls: string
+  onMaxCallsChange: (v: string) => void
+  disabled?: boolean
+}) {
+  return (
+    <div className="space-y-2">
+      <label className="text-[12px] text-muted-foreground">限额口径</label>
+      <div className="flex gap-2">
+        {(['credits', 'calls'] as const).map((m) => (
+          <Button
+            key={m}
+            type="button"
+            size="sm"
+            variant={mode === m ? 'default' : 'outline'}
+            onClick={() => onModeChange(m)}
+            disabled={disabled}
+          >
+            {m === 'credits' ? '按积分' : '按有效调用次数'}
+          </Button>
+        ))}
+      </div>
+      {mode === 'credits' ? (
+        <div>
+          <label className="text-[12px] text-muted-foreground">积分上限（留空不限）</label>
+          <Input
+            inputMode="decimal"
+            placeholder="例如 100"
+            value={maxCredits}
+            onChange={(e) => onMaxCreditsChange(e.target.value)}
+            disabled={disabled}
+          />
+        </div>
+      ) : (
+        <div>
+          <label className="text-[12px] text-muted-foreground">有效调用次数上限（留空不限）</label>
+          <Input
+            inputMode="numeric"
+            placeholder="例如 1000"
+            value={maxCalls}
+            onChange={(e) => onMaxCallsChange(e.target.value)}
+            disabled={disabled}
+          />
+        </div>
+      )}
+      <p className="text-[11px] text-muted-foreground">
+        达到上限后该 Key 的请求返回 429。有效调用只统计成功结算的请求；重置统计会清零已用量。
+      </p>
+    </div>
+  )
+}
+
+function formatLimit(k: ClientKeyItem): { text: string; over: boolean } {
+  if (k.billingMode === 'calls') {
+    const used = k.totalSuccessfulCalls ?? 0
+    if (k.maxCalls == null) return { text: `${used} 次 / 不限`, over: false }
+    return { text: `${used} / ${k.maxCalls} 次`, over: used >= k.maxCalls }
+  }
+  const used = k.totalCredits ?? 0
+  if (k.maxCredits == null) return { text: `${used.toFixed(2)} / 不限`, over: false }
+  return { text: `${used.toFixed(2)} / ${k.maxCredits}`, over: used >= k.maxCredits }
+}
+
 export function ClientKeysPage() {
   const { data, isLoading } = useClientKeys()
   // 已注册分组列表（来自 groups.json 注册表，与凭据的 groups 字段解耦）
@@ -50,12 +129,16 @@ export function ClientKeysPage() {
   const resetStats = useResetClientKeyStats()
   const updateKey = useUpdateClientKey()
   const rotateKey = useRotateClientKey()
+  const setMaxCredits = useSetClientKeyMaxCredits()
   const confirm = useConfirm()
 
   const [createOpen, setCreateOpen] = useState(false)
   const [createName, setCreateName] = useState('')
   const [createDesc, setCreateDesc] = useState('')
   const [createGroup, setCreateGroup] = useState('')
+  const [createMode, setCreateMode] = useState<BillingMode>('credits')
+  const [createMaxCredits, setCreateMaxCredits] = useState('')
+  const [createMaxCalls, setCreateMaxCalls] = useState('')
   const [createdKey, setCreatedKey] = useState<CreateClientKeyResponse | null>(null)
   const [showCreatedPlain, setShowCreatedPlain] = useState(true)
 
@@ -64,6 +147,9 @@ export function ClientKeysPage() {
   const [editName, setEditName] = useState('')
   const [editDesc, setEditDesc] = useState('')
   const [editGroup, setEditGroup] = useState('')
+  const [editMode, setEditMode] = useState<BillingMode>('credits')
+  const [editMaxCredits, setEditMaxCredits] = useState('')
+  const [editMaxCalls, setEditMaxCalls] = useState('')
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -72,17 +158,29 @@ export function ClientKeysPage() {
       toast.error('请填写名称')
       return
     }
+    const maxCredits = createMode === 'credits' ? parseLimit(createMaxCredits, false) : null
+    const maxCalls = createMode === 'calls' ? parseLimit(createMaxCalls, true) : null
+    if (maxCredits === undefined || maxCalls === undefined) {
+      toast.error('上限需为非负数（调用次数需为整数），留空表示不限')
+      return
+    }
     try {
       const res = await createKey.mutateAsync({
         name,
         description: createDesc.trim() || undefined,
         group: createGroup.trim() || undefined,
+        billingMode: createMode,
+        maxCredits: maxCredits ?? undefined,
+        maxCalls: maxCalls ?? undefined,
       })
       setCreatedKey(res)
       setCreateOpen(false)
       setCreateName('')
       setCreateDesc('')
       setCreateGroup('')
+      setCreateMode('credits')
+      setCreateMaxCredits('')
+      setCreateMaxCalls('')
       setShowCreatedPlain(true)
     } catch (err) {
       toast.error('创建失败：' + extractErrorMessage(err))
@@ -164,17 +262,36 @@ export function ClientKeysPage() {
     setEditName(item.name)
     setEditDesc(item.description ?? '')
     setEditGroup(item.group ?? '')
+    setEditMode(item.billingMode ?? 'credits')
+    setEditMaxCredits(item.maxCredits != null ? String(item.maxCredits) : '')
+    setEditMaxCalls(item.maxCalls != null ? String(item.maxCalls) : '')
     setEditOpen(true)
   }
 
   const handleEditSave = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!editTarget) return
+    const maxCredits = parseLimit(editMaxCredits, false)
+    const maxCalls = parseLimit(editMaxCalls, true)
+    if (maxCredits === undefined || maxCalls === undefined) {
+      toast.error('上限需为非负数（调用次数需为整数），留空表示不限')
+      return
+    }
     try {
       await updateKey.mutateAsync({
         id: editTarget.id,
-        req: { name: editName.trim(), description: editDesc.trim(), group: editGroup.trim() },
+        req: {
+          name: editName.trim(),
+          description: editDesc.trim(),
+          group: editGroup.trim(),
+          billingMode: editMode,
+          maxCalls: editMode === 'calls' ? (maxCalls ?? undefined) : undefined,
+        },
       })
+      // 积分上限走独立接口；仅在变化时提交（calls 模式下保留原积分上限不动）
+      if (editMode === 'credits' && maxCredits !== (editTarget.maxCredits ?? null)) {
+        await setMaxCredits.mutateAsync({ id: editTarget.id, maxCredits })
+      }
       toast.success('已更新')
       setEditOpen(false)
     } catch (err) {
@@ -223,7 +340,7 @@ export function ClientKeysPage() {
       ) : (
         <Card>
           <CardContent className="overflow-x-auto p-0">
-            <table className="w-full min-w-[920px] text-sm">
+            <table className="w-full min-w-[1040px] text-sm">
               <thead className="text-[12px] text-muted-foreground border-b border-border/60">
                 <tr className="whitespace-nowrap">
                   <th className="text-left font-medium px-4 py-3">ID</th>
@@ -232,6 +349,7 @@ export function ClientKeysPage() {
                   <th className="text-left font-medium px-4 py-3">分组</th>
                   <th className="text-left font-medium px-4 py-3">状态</th>
                   <th className="text-right font-medium px-4 py-3">总调用</th>
+                  <th className="text-right font-medium px-4 py-3">已用 / 上限</th>
                   <th className="text-right font-medium px-4 py-3">输入</th>
                   <th className="text-right font-medium px-4 py-3">输出</th>
                   <th className="text-left font-medium px-4 py-3">最后使用</th>
@@ -293,6 +411,19 @@ export function ClientKeysPage() {
                       )}
                     </td>
                     <td className="px-4 py-3 text-right tabular-nums">{k.totalCalls}</td>
+                    <td className="px-4 py-3 text-right tabular-nums">
+                      {(() => {
+                        const l = formatLimit(k)
+                        return (
+                          <span
+                            className={l.over ? 'font-medium text-destructive' : ''}
+                            title={k.billingMode === 'calls' ? '按有效调用次数限额' : '按累计积分限额'}
+                          >
+                            {l.text}
+                          </span>
+                        )
+                      })()}
+                    </td>
                     <td className="px-4 py-3 text-right tabular-nums">{formatTokens(k.totalInputTokens)}</td>
                     <td className="px-4 py-3 text-right tabular-nums">{formatTokens(k.totalOutputTokens)}</td>
                     <td className="px-4 py-3 text-[12px] text-muted-foreground">
@@ -305,7 +436,7 @@ export function ClientKeysPage() {
                           variant="ghost"
                           className="h-7 w-7"
                           onClick={() => startEdit(k)}
-                          title="改名"
+                          title="编辑名称、分组与限额"
                         >
                           <Pencil className="h-3.5 w-3.5" />
                         </Button>
@@ -390,6 +521,15 @@ export function ClientKeysPage() {
                 绑定后该 Key 仅会使用含此分组的账号（严格隔离，分组内无可用账号时请求会失败）。
               </p>
             </div>
+            <LimitFields
+              mode={createMode}
+              onModeChange={setCreateMode}
+              maxCredits={createMaxCredits}
+              onMaxCreditsChange={setCreateMaxCredits}
+              maxCalls={createMaxCalls}
+              onMaxCallsChange={setCreateMaxCalls}
+              disabled={createKey.isPending}
+            />
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setCreateOpen(false)} disabled={createKey.isPending}>
                 取消
@@ -460,7 +600,7 @@ export function ClientKeysPage() {
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>编辑 Key</DialogTitle>
-            <DialogDescription>修改名称与描述（不影响 Key 值与统计）</DialogDescription>
+            <DialogDescription>修改名称、描述、分组与限额（不影响 Key 值与统计）</DialogDescription>
           </DialogHeader>
           <form onSubmit={handleEditSave} className="space-y-3 py-2">
             <div>
@@ -484,10 +624,19 @@ export function ClientKeysPage() {
                 绑定后仅调度该分组内账号（严格隔离）。选「不绑定」表示解除绑定。
               </p>
             </div>
+            <LimitFields
+              mode={editMode}
+              onModeChange={setEditMode}
+              maxCredits={editMaxCredits}
+              onMaxCreditsChange={setEditMaxCredits}
+              maxCalls={editMaxCalls}
+              onMaxCallsChange={setEditMaxCalls}
+              disabled={updateKey.isPending || setMaxCredits.isPending}
+            />
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setEditOpen(false)}>取消</Button>
-              <Button type="submit" disabled={updateKey.isPending}>
-                {updateKey.isPending ? '保存中…' : '保存'}
+              <Button type="submit" disabled={updateKey.isPending || setMaxCredits.isPending}>
+                {updateKey.isPending || setMaxCredits.isPending ? '保存中…' : '保存'}
               </Button>
             </DialogFooter>
           </form>

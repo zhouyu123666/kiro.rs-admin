@@ -1,5 +1,12 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
-import { getByCredential, getByModel, getOverview, getTimeSeries } from '@/api/stats'
+import {
+  getByCredential,
+  getByKey,
+  getByModel,
+  getCredentialActivity,
+  getOverview,
+  getTimeSeries,
+} from '@/api/stats'
 import type { StatsFilter, StatsTimeFilter } from '@/types/api'
 
 /**
@@ -47,6 +54,26 @@ export function useByModel(time: StatsTimeFilter, filter?: StatsFilter) {
     queryKey: ['stats', 'by-model', ...timeKey(time), filter?.keyId ?? 'all', filter?.group ?? 'all'],
     queryFn: () => getByModel(time, filter),
     ...COMMON,
+  })
+}
+
+export function useByKey(time: StatsTimeFilter, filter?: StatsFilter) {
+  return useQuery({
+    queryKey: ['stats', 'by-key', ...timeKey(time), filter?.group ?? 'all'],
+    queryFn: () => getByKey(time, filter),
+    ...COMMON,
+  })
+}
+
+/** 凭据活跃度（今日 / 近 60 秒），15 秒刷新 */
+export function useCredentialActivity() {
+  return useQuery({
+    queryKey: ['stats', 'credential-activity'],
+    queryFn: getCredentialActivity,
+    refetchInterval: 15_000,
+    staleTime: 10_000,
+    placeholderData: keepPreviousData,
+    refetchOnWindowFocus: false,
   })
 }
 

@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
 use crate::admin::proxy_pool::{ProxyInFlightGuard, ProxyPoolManager};
-use crate::admin::trace_db::{TraceAttempt, TraceSink, TraceStage, outcome, truncate_snippet};
+use crate::admin::trace_db::{
+    TraceAttempt, TraceRoute, TraceSink, TraceStage, outcome, truncate_snippet,
+};
 use crate::anthropic::converter::normalize_model_id;
 use crate::http_client::{ProxyConfig, build_client_with_timeouts};
 use crate::kiro::endpoint::{
@@ -71,6 +73,8 @@ struct ClientCache {
     /// 受保护、不参与淘汰的 key（全局代理）
     protected: Option<ProxyConfig>,
     cap: usize,
+    /// 构建这些 Client 时使用的上游超时版本号
+    generation: u64,
 }
 
 impl ClientCache {
@@ -82,7 +86,16 @@ impl ClientCache {
             order: std::collections::VecDeque::new(),
             protected,
             cap,
+            generation: 0,
         }
+    }
+
+    /// 上游超时变更后丢弃全部 Client（含受保护条目），之后按需重建。
+    /// 已经拿到旧 Client 的进行中请求不受影响。
+    fn reset(&mut self, generation: u64) {
+        self.map.clear();
+        self.order.clear();
+        self.generation = generation;
     }
 
     fn get(&self, key: &Option<ProxyConfig>) -> Option<Client> {
@@ -243,18 +256,19 @@ impl KiroProvider {
             "默认端点 {} 未在 endpoints 注册表中",
             default_endpoint
         );
-        let config = token_manager.config();
-        let tls_backend = config.tls_backend;
+        let tls_backend = token_manager.config().tls_backend;
+        let timeouts = token_manager.upstream_timeouts();
         // 预热：构建全局代理对应的 Client（作为受保护的常驻条目）
         let initial_client = build_client_with_timeouts(
             proxy.as_ref(),
-            config.upstream_total_timeout_secs,
+            timeouts.total_secs,
             tls_backend,
-            config.upstream_connect_timeout_secs,
-            config.upstream_read_timeout_secs,
+            timeouts.connect_secs,
+            timeouts.read_secs,
         )
         .expect("创建 HTTP 客户端失败");
-        let client_cache = ClientCache::new(proxy.clone(), initial_client, CLIENT_CACHE_CAP);
+        let mut client_cache = ClientCache::new(proxy.clone(), initial_client, CLIENT_CACHE_CAP);
+        client_cache.generation = token_manager.upstream_timeouts_generation();
 
         Self {
             token_manager,
@@ -269,16 +283,20 @@ impl KiroProvider {
 
     fn client_for_proxy(&self, proxy: Option<ProxyConfig>) -> anyhow::Result<Client> {
         let mut cache = self.client_cache.lock();
+        let generation = self.token_manager.upstream_timeouts_generation();
+        if cache.generation != generation {
+            cache.reset(generation);
+        }
         if let Some(client) = cache.get(&proxy) {
             return Ok(client);
         }
-        let config = self.token_manager.config();
+        let timeouts = self.token_manager.upstream_timeouts();
         let client = build_client_with_timeouts(
             proxy.as_ref(),
-            config.upstream_total_timeout_secs,
+            timeouts.total_secs,
             self.tls_backend,
-            config.upstream_connect_timeout_secs,
-            config.upstream_read_timeout_secs,
+            timeouts.connect_secs,
+            timeouts.read_secs,
         )?;
         cache.insert(proxy, client.clone());
         Ok(client)
@@ -1156,6 +1174,13 @@ impl KiroProvider {
                     // 命中率只统计每个请求的首次选号，重试换号不重复计入
                     if attempt == 0 {
                         self.token_manager.record_route(&route);
+                        if let Some(sink) = sink {
+                            sink.on_route(TraceRoute {
+                                session_id: session.clone(),
+                                sticky_outcome: route.sticky_outcome.as_str(),
+                                previous_credential_id: route.previous_credential_id,
+                            });
+                        }
                     }
                     if route.sticky_outcome != StickyOutcome::Off {
                         tracing::debug!(
@@ -1168,13 +1193,19 @@ impl KiroProvider {
                     c
                 }
                 Err(e) => {
+                    // 选号阶段本地 RPM 打满时没有请求发到上游，单独归类
+                    let kind = if is_local_rate_limit(&e) {
+                        outcome::LOCAL_RATE_LIMITED
+                    } else {
+                        outcome::UNKNOWN
+                    };
                     Self::emit_attempt(
                         sink,
                         attempt,
                         0,
                         "",
                         None,
-                        outcome::UNKNOWN,
+                        kind,
                         Some(&e.to_string()),
                         attempt_start,
                     );
@@ -2095,6 +2126,12 @@ fn strip_history_reasoning_content(request_body: &str) -> Option<String> {
 
 fn is_rate_limit_error(error: &anyhow::Error) -> bool {
     error.downcast_ref::<UpstreamRateLimitError>().is_some()
+}
+
+fn is_local_rate_limit(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<UpstreamRateLimitError>()
+        .is_some_and(UpstreamRateLimitError::is_local)
 }
 
 fn take_rate_limit_error(last_error: &mut Option<anyhow::Error>) -> Option<anyhow::Error> {

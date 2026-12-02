@@ -1,7 +1,9 @@
 import axios from 'axios'
 import { storage } from '@/lib/storage'
 import type {
+  CredentialActivityMap,
   CredentialDistribution,
+  KeyDistribution,
   ModelDistribution,
   OverviewStats,
   StatsFilter,
@@ -45,6 +47,19 @@ export async function getByModel(time: StatsTimeFilter, filter?: StatsFilter): P
   const { data } = await api.get<ModelDistribution[]>('/stats/by-model', {
     params: statsParams(time, filter),
   })
+  return data
+}
+
+/** 按入口 Key 分布（不接受 keyId 过滤） */
+export async function getByKey(time: StatsTimeFilter, filter?: StatsFilter): Promise<KeyDistribution[]> {
+  const { data } = await api.get<KeyDistribution[]>('/stats/by-key', {
+    params: statsParams(time, filter?.group ? { group: filter.group } : undefined),
+  })
+  return data
+}
+
+export async function getCredentialActivity(): Promise<CredentialActivityMap> {
+  const { data } = await api.get<CredentialActivityMap>('/stats/credential-activity')
   return data
 }
 

@@ -9,7 +9,8 @@ use axum::{
 
 use super::{
     handlers::{
-        add_credential, add_proxy, apply_image_update, assign_proxies_round_robin,
+        add_credential, add_proxy, audit_suspended_credentials, get_proxy_failover_config,
+        rotate_credential_proxies, set_proxy_failover_config, apply_image_update, assign_proxies_round_robin,
         assign_proxy_to_credential, batch_add_proxies, batch_import_credentials, check_all_proxies,
         check_proxy, check_proxy_url, check_rate_limit, check_update, clear_throttle, clear_traces,
         complete_social_login, complete_social_relogin, create_client_key, create_group,
@@ -22,11 +23,13 @@ use super::{
         poll_idc_login, poll_idc_relogin, poll_social_login, poll_social_relogin,
         pull_update_image, replace_model_mappings, reset_all_success_count, reset_client_key_stats,
         reset_failure_count, reset_success_count, rollback_image_update, rotate_client_key,
-        set_account_throttle_config, set_client_key_disabled, set_session_affinity_config, get_session_affinity_config, set_credential_disabled,
+        set_account_throttle_config, set_client_key_disabled, set_client_key_max_credits, set_session_affinity_config, get_session_affinity_config, get_cache_metering_config, set_cache_metering_config, get_custom_headers, set_custom_headers, set_credential_disabled,
+        get_self_heal_config, set_self_heal_config, get_model_api_retry_config,
+        set_model_api_retry_config, get_upstream_timeouts_config, set_upstream_timeouts_config,
         set_credential_overage, set_credential_priority, set_global_proxy, set_load_balancing_mode,
         set_log_governance_config, set_proxy_balancing_mode, set_proxy_enabled,
         set_quota_reset_recovery_config, set_retry_policy, set_tool_compatibility_mode, set_update_config, start_idc_login, start_idc_relogin, start_social_login,
-        start_social_relogin, stats_by_credential, stats_by_model, stats_overview,
+        start_social_relogin, stats_by_credential, stats_by_key, stats_by_model, stats_credential_activity, stats_overview,
         stats_timeseries, test_credential_response, trace_failure_stats, update_admin_key,
         update_client_key, update_credential, update_group, update_refresh_token,
         upsert_model_mapping,
@@ -82,6 +85,10 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route("/credentials/reset-stats", post(reset_all_success_count))
         .route("/credentials/batch-import", post(batch_import_credentials))
         .route(
+            "/credentials/audit-suspended",
+            post(audit_suspended_credentials),
+        )
+        .route(
             "/credentials/disable-quota-exceeded",
             post(disable_quota_exceeded),
         )
@@ -97,6 +104,11 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route("/proxy-pool/batch", post(batch_add_proxies))
         .route("/proxy-pool/check-url", post(check_proxy_url))
         .route("/proxy-pool/check-all", post(check_all_proxies))
+        .route("/proxy-pool/rotate", post(rotate_credential_proxies))
+        .route(
+            "/config/proxy-failover",
+            get(get_proxy_failover_config).put(set_proxy_failover_config),
+        )
         .route(
             "/proxy-pool/assign-round-robin",
             post(assign_proxies_round_robin),
@@ -119,6 +131,26 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route(
             "/config/session-affinity",
             get(get_session_affinity_config).put(set_session_affinity_config),
+        )
+        .route(
+            "/config/self-heal",
+            get(get_self_heal_config).put(set_self_heal_config),
+        )
+        .route(
+            "/config/model-api-retry",
+            get(get_model_api_retry_config).put(set_model_api_retry_config),
+        )
+        .route(
+            "/config/upstream-timeouts",
+            get(get_upstream_timeouts_config).put(set_upstream_timeouts_config),
+        )
+        .route(
+            "/config/custom-headers",
+            get(get_custom_headers).put(set_custom_headers),
+        )
+        .route(
+            "/config/cache-metering",
+            get(get_cache_metering_config).put(set_cache_metering_config),
         )
         .route(
             "/config/quota-reset-recovery",
@@ -188,6 +220,10 @@ pub fn create_admin_router(state: AdminState) -> Router {
         )
         .route("/client-keys/{id}/disabled", post(set_client_key_disabled))
         .route(
+            "/client-keys/{id}/max-credits",
+            post(set_client_key_max_credits),
+        )
+        .route(
             "/client-keys/{id}/reset-stats",
             post(reset_client_key_stats),
         )
@@ -205,6 +241,8 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route("/stats/timeseries", get(stats_timeseries))
         .route("/stats/by-model", get(stats_by_model))
         .route("/stats/by-credential", get(stats_by_credential))
+        .route("/stats/credential-activity", get(stats_credential_activity))
+        .route("/stats/by-key", get(stats_by_key))
         .route("/traces/failure-stats", get(trace_failure_stats))
         .route("/traces", get(list_traces).delete(clear_traces))
         .layer(middleware::from_fn_with_state(

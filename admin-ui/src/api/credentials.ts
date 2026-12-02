@@ -22,6 +22,10 @@ import type {
   AssignProxyRequest,
   ProxyCheckResponse,
   ProxyCheckAllResponse,
+  ProxyRotationResponse,
+  ProxyFailoverConfig,
+  AuditSuspendedRequest,
+  AuditSuspendedResponse,
   AssignRoundRobinResponse,
   StartIdcLoginRequest,
   StartIdcLoginResponse,
@@ -452,15 +456,54 @@ export const LB_LABEL: Record<LoadBalancingMode, string> = {
 export const nextLbMode = (m: LoadBalancingMode): LoadBalancingMode =>
   LB_ORDER[(LB_ORDER.indexOf(m) + 1) % LB_ORDER.length]
 
+export interface LoadBalancingConfig {
+  mode: LoadBalancingMode
+  /** true 时 priority 数值越大越优先 */
+  invertPriority: boolean
+}
+
 // 获取负载均衡模式
-export async function getLoadBalancingMode(): Promise<{ mode: LoadBalancingMode }> {
-  const { data } = await api.get<{ mode: LoadBalancingMode }>('/config/load-balancing')
+export async function getLoadBalancingMode(): Promise<LoadBalancingConfig> {
+  const { data } = await api.get<LoadBalancingConfig>('/config/load-balancing')
   return data
 }
 
-// 设置负载均衡模式
-export async function setLoadBalancingMode(mode: LoadBalancingMode): Promise<{ mode: LoadBalancingMode }> {
-  const { data } = await api.put<{ mode: LoadBalancingMode }>('/config/load-balancing', { mode })
+// 设置负载均衡模式（mode / invertPriority 任一可省略）
+export async function setLoadBalancingConfig(
+  req: Partial<LoadBalancingConfig>,
+): Promise<LoadBalancingConfig> {
+  const { data } = await api.put<LoadBalancingConfig>('/config/load-balancing', req)
+  return data
+}
+
+export async function setLoadBalancingMode(mode: LoadBalancingMode): Promise<LoadBalancingConfig> {
+  return setLoadBalancingConfig({ mode })
+}
+
+// 代理故障转移配置
+export async function getProxyFailoverConfig(): Promise<ProxyFailoverConfig> {
+  const { data } = await api.get<ProxyFailoverConfig>('/config/proxy-failover')
+  return data
+}
+
+export async function setProxyFailoverConfig(
+  req: Partial<ProxyFailoverConfig>,
+): Promise<ProxyFailoverConfig> {
+  const { data } = await api.put<ProxyFailoverConfig>('/config/proxy-failover', req)
+  return data
+}
+
+// 立即按代理健康状态轮换凭据代理
+export async function rotateCredentialProxies(): Promise<ProxyRotationResponse> {
+  const { data } = await api.post<ProxyRotationResponse>('/proxy-pool/rotate')
+  return data
+}
+
+// 用历史错误日志排查封号凭据
+export async function auditSuspendedCredentials(
+  req: AuditSuspendedRequest = {},
+): Promise<AuditSuspendedResponse> {
+  const { data } = await api.post<AuditSuspendedResponse>('/credentials/audit-suspended', req)
   return data
 }
 

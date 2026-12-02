@@ -30,6 +30,13 @@ pub struct CredentialStatusItem {
     pub priority: u32,
     /// 每分钟请求数上限（0 = 不限速）
     pub rpm_limit: u32,
+    /// 负载因子（balanced 模式 SWRR 权重）
+    pub load_factor: u32,
+    /// 凭据创建时间（RFC3339）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    /// 当前在途请求数
+    pub in_flight: u32,
     /// 当前滑动窗口内已用请求条数
     pub rpm_current: u32,
     /// 是否被禁用
@@ -188,6 +195,10 @@ pub struct AddCredentialRequest {
     #[serde(default = "default_rpm_limit")]
     pub rpm_limit: u32,
 
+    /// 负载因子（balanced 模式的平滑加权轮询权重，默认 10；0 视为 10）
+    #[serde(default = "default_load_factor", alias = "weight")]
+    pub load_factor: u32,
+
     /// 凭据级 Region 配置（用于 OIDC token 刷新）
     /// 未配置时回退到 config.json 的全局 region
     pub region: Option<String>,
@@ -247,6 +258,11 @@ fn default_rpm_limit() -> u32 {
     10
 }
 
+/// 负载因子缺省值
+fn default_load_factor() -> u32 {
+    10
+}
+
 /// 更新 refreshToken 请求
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -282,6 +298,9 @@ pub struct UpdateCredentialRequest {
     /// 每分钟请求数上限（None 表示不修改，0 表示不限速）
     #[serde(default)]
     pub rpm_limit: Option<u32>,
+    /// 负载因子（None 表示不修改，0 视为默认 10）
+    #[serde(default, alias = "weight")]
+    pub load_factor: Option<u32>,
 }
 
 /// 添加凭据成功响应
@@ -530,22 +549,53 @@ pub struct EnableOverageAllResult {
     pub failure_messages: Vec<String>,
 }
 
+// ============ 历史日志封号排查 ============
+
+/// 历史日志封号排查请求
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditSuspendedRequest {
+    /// 是否仅排查已禁用的凭据（默认 true）
+    #[serde(default)]
+    pub only_disabled: Option<bool>,
+    /// 指定排查的凭据 ID 列表（可选）
+    #[serde(default)]
+    pub credential_ids: Option<Vec<u64>>,
+}
+
+/// 历史日志封号排查结果
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditSuspendedResponse {
+    pub scanned_count: usize,
+    pub banned_count: usize,
+    pub updated_count: usize,
+    pub updated_ids: Vec<u64>,
+    pub banned_ids: Vec<u64>,
+}
+
 // ============ 负载均衡配置 ============
 
 /// 负载均衡模式响应
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoadBalancingModeResponse {
-    /// 当前模式（"priority" 或 "balanced"）
+    /// 当前模式（"priority" / "balanced" / "least_conn"）
     pub mode: String,
+    /// 是否反转优先级（true 时 priority 数值越大越优先）
+    pub invert_priority: bool,
 }
 
 /// 设置负载均衡模式请求
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetLoadBalancingModeRequest {
-    /// 模式（"priority" 或 "balanced"）
-    pub mode: String,
+    /// 模式（"priority" / "balanced" / "least_conn"）；不传则不修改
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// 是否反转优先级；不传则不修改
+    #[serde(default)]
+    pub invert_priority: Option<bool>,
 }
 
 /// 代理均衡模式响应
@@ -614,6 +664,118 @@ pub struct SetSessionAffinityConfigRequest {
     /// 绑定有效期秒数；缺省表示不修改，60..=86400
     #[serde(default)]
     pub ttl_secs: Option<u64>,
+}
+
+/// 自愈与封禁识别配置响应
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfHealConfigResponse {
+    /// 是否识别封禁文案并立即禁用凭据
+    pub suspended_detection_enabled: bool,
+    /// 自定义封禁关键词（规范化为小写）
+    pub suspended_ban_keywords: Vec<String>,
+    /// 是否启用受控自愈
+    pub enabled: bool,
+    /// 同一凭据两次自愈的最小间隔（秒）
+    pub min_interval_secs: u64,
+    /// 连续自愈最大轮数（0 = 不限）
+    pub max_consecutive_rounds: u32,
+    /// 所有凭据当前的最大连续自愈轮数（只读）
+    pub consecutive_rounds: u32,
+    /// 累计自愈次数（只读）
+    pub total_count: u64,
+}
+
+/// 更新自愈与封禁识别配置；字段缺省表示不修改
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSelfHealConfigRequest {
+    #[serde(default)]
+    pub suspended_detection_enabled: Option<bool>,
+    /// 传空数组表示清空
+    #[serde(default)]
+    pub suspended_ban_keywords: Option<Vec<String>>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub min_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub max_consecutive_rounds: Option<u32>,
+}
+
+/// 容量类 429（非账号级）网关内重试配置
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelApiRetryConfigResponse {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetModelApiRetryConfigRequest {
+    pub enabled: bool,
+}
+
+/// 上游超时配置（秒）
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamTimeoutsConfigResponse {
+    pub connect_timeout_secs: u64,
+    pub read_timeout_secs: u64,
+    /// 0 = 不限
+    pub total_timeout_secs: u64,
+}
+
+/// 更新上游超时；字段缺省表示不修改
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetUpstreamTimeoutsConfigRequest {
+    #[serde(default)]
+    pub connect_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub read_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub total_timeout_secs: Option<u64>,
+}
+
+/// 自定义响应头规则
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomHeadersConfigResponse {
+    pub headers: Vec<crate::model::custom_headers::CustomHeaderRule>,
+}
+
+/// 整体替换自定义响应头规则
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetCustomHeadersRequest {
+    pub headers: Vec<crate::model::custom_headers::CustomHeaderRule>,
+}
+
+/// 缓存计量配置与统计
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheMeteringConfigResponse {
+    /// 总开关（可热切换）
+    pub enabled: bool,
+    /// 生效容量（只读，改配置后重启）
+    pub capacity: usize,
+    /// 当前条目数
+    pub entries: usize,
+    /// 是否落盘（只读）
+    pub persist_enabled: bool,
+    /// 是否记录 miss 归因（只读）
+    pub miss_diagnostics: bool,
+    /// 进程累计计数
+    pub stats: crate::anthropic::cache_metering::StatsSnapshot,
+}
+
+/// 更新缓存计量开关
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetCacheMeteringConfigRequest {
+    #[serde(default)]
+    pub enabled: Option<bool>,
 }
 
 /// 月度额度重置后自动恢复配置响应
@@ -750,6 +912,40 @@ pub struct ProxyCheckAllResponse {
     pub healthy: usize,
     pub unhealthy: usize,
     pub auto_disabled: usize,
+    /// 本轮代理自动轮换结果
+    pub rotation: ProxyRotationResponse,
+}
+
+/// 代理自动轮换结果
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyRotationResponse {
+    /// 从不可用代理轮换到其它可用代理的凭据数
+    pub rotated: usize,
+    /// 因无可用代理而回退直连的凭据数
+    pub switched_to_direct: usize,
+    /// 已恢复可用代理、从自动直连改回代理的凭据数
+    pub restored_to_proxy: usize,
+    /// 代理不可用但无处可换、保持原配置的凭据数
+    pub unresolved: usize,
+}
+
+/// 代理故障转移配置
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyFailoverConfigResponse {
+    pub auto_rotate_enabled: bool,
+    pub direct_fallback_enabled: bool,
+}
+
+/// 设置代理故障转移配置请求
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetProxyFailoverConfigRequest {
+    #[serde(default)]
+    pub auto_rotate_enabled: Option<bool>,
+    #[serde(default)]
+    pub direct_fallback_enabled: Option<bool>,
 }
 
 /// 轮询批量分配请求
@@ -967,10 +1163,20 @@ pub struct ClientKeyItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<String>,
     pub total_calls: u64,
+    /// 有效调用次数（成功结算的请求数）
+    pub total_successful_calls: u64,
+    pub billing_mode: super::client_keys::BillingMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_calls: Option<u64>,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub total_cache_creation_tokens: u64,
     pub total_cache_read_tokens: u64,
+    /// 累计积分
+    pub total_credits: f64,
+    /// 积分上限（None 表示不限制）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_credits: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     /// 是否系统密钥（config.json apiKey 导入，不可删除 / 不可轮换）
@@ -995,6 +1201,13 @@ pub struct CreateClientKeyRequest {
     pub description: Option<String>,
     #[serde(default)]
     pub group: Option<String>,
+    /// 积分上限（可选；省略表示不限制）
+    #[serde(default)]
+    pub max_credits: Option<f64>,
+    #[serde(default)]
+    pub billing_mode: super::client_keys::BillingMode,
+    #[serde(default)]
+    pub max_calls: Option<u64>,
 }
 
 /// 创建客户端 Key 响应（明文 Key 仅在此处返回一次）
@@ -1015,6 +1228,20 @@ pub struct UpdateClientKeyRequest {
     pub description: Option<String>,
     #[serde(default)]
     pub group: Option<String>,
+    /// 计费方式；与 max_calls 一起整体替换
+    #[serde(default)]
+    pub billing_mode: Option<super::client_keys::BillingMode>,
+    #[serde(default)]
+    pub max_calls: Option<u64>,
+}
+
+/// 设置客户端 Key 的积分上限
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetClientKeyMaxCreditsRequest {
+    /// 积分上限；null 或省略表示取消限制
+    #[serde(default)]
+    pub max_credits: Option<f64>,
 }
 
 // ============ IdC 设备授权登录 ============
@@ -1290,6 +1517,12 @@ pub struct GroupItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub created_at: String,
+    /// 分组级负载均衡模式覆盖（None = 继承全局）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load_balancing_mode: Option<String>,
+    /// 分组级优先级反转覆盖（None = 继承全局）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invert_priority: Option<bool>,
     /// 引用计数：有多少个凭据带这个分组（前端展示 / 删除前提醒）
     pub credential_count: usize,
     /// 引用计数：有多少把客户端 Key 绑定这个分组
@@ -1323,6 +1556,18 @@ pub struct UpdateGroupRequest {
     /// 新备注；传空字符串清除备注；不传字段则保留
     #[serde(default)]
     pub description: Option<String>,
+    /// 负载均衡模式覆盖（priority / balanced / least_conn）
+    #[serde(default)]
+    pub load_balancing_mode: Option<String>,
+    /// 是否重置负载均衡模式为继承全局
+    #[serde(default)]
+    pub reset_load_balancing_mode: Option<bool>,
+    /// 优先级反转覆盖
+    #[serde(default)]
+    pub invert_priority: Option<bool>,
+    /// 是否重置优先级反转为继承全局
+    #[serde(default)]
+    pub reset_invert_priority: Option<bool>,
 }
 
 /// 删除分组的可选查询参数

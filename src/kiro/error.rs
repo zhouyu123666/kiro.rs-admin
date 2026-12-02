@@ -1,11 +1,26 @@
 //! Shared typed errors for Kiro upstream calls.
 
-/// The upstream still returned HTTP 429 after any applicable failover/retry.
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("upstream rate limited")]
+/// 给客户端的 HTTP 429，可带 Retry-After。
+///
+/// 通常表示上游在故障转移/重试后仍返回 429；网关自己的单账号 RPM 限流（请求没有发到上游）
+/// 也复用这个类型，调用方都映射为 429，`is_local` 只影响 trace 和日志里的归类。
+#[derive(Debug, Clone)]
 pub struct UpstreamRateLimitError {
     retry_after: Option<String>,
+    local: bool,
 }
+
+impl std::fmt::Display for UpstreamRateLimitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.local {
+            "local per-account RPM limit reached"
+        } else {
+            "upstream rate limited"
+        })
+    }
+}
+
+impl std::error::Error for UpstreamRateLimitError {}
 
 /// 上游在读超时或总超时内没有返回响应（不含连接阶段的超时）。
 #[derive(Debug, thiserror::Error)]
@@ -51,7 +66,21 @@ impl UpstreamRateLimitError {
     pub(crate) fn new(retry_after: Option<String>) -> Self {
         Self {
             retry_after: retry_after.and_then(normalize_retry_after),
+            local: false,
         }
+    }
+
+    /// 网关自己的单账号 RPM 已打满：请求在发往上游之前就被拒绝。
+    pub(crate) fn local_rpm_limit(retry_after_secs: u64) -> Self {
+        Self {
+            retry_after: Some(retry_after_secs.max(1).to_string()),
+            local: true,
+        }
+    }
+
+    /// 由网关本地拒绝（而不是上游返回 429）时为 true。
+    pub fn is_local(&self) -> bool {
+        self.local
     }
 
     pub(crate) fn from_headers(headers: &http::HeaderMap) -> Self {
@@ -88,6 +117,20 @@ fn normalize_retry_after(value: String) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_rpm_limit_is_labelled_apart_from_upstream_429() {
+        let local = UpstreamRateLimitError::local_rpm_limit(12);
+        assert!(local.is_local());
+        assert_eq!(local.retry_after(), Some("12"));
+        assert!(!local.should_retry_locally());
+        assert_eq!(local.to_string(), "local per-account RPM limit reached");
+
+        let upstream = UpstreamRateLimitError::new(None);
+        assert!(!upstream.is_local());
+        assert_eq!(upstream.to_string(), "upstream rate limited");
+        assert_eq!(UpstreamRateLimitError::local_rpm_limit(0).retry_after(), Some("1"));
+    }
 
     #[test]
     fn model_unavailable_defaults_retry_after_to_five_seconds() {

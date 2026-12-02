@@ -26,6 +26,12 @@ pub struct Group {
     pub description: Option<String>,
     /// 创建时间（ISO8601）
     pub created_at: String,
+    /// 分组级负载均衡模式覆盖（None 表示继承全局）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_balancing_mode: Option<String>,
+    /// 分组级优先级反转覆盖（None 表示继承全局）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invert_priority: Option<bool>,
 }
 
 /// 分组管理器（线程安全 + 自动持久化）
@@ -139,6 +145,8 @@ impl GroupManager {
                 .map(|d| d.trim().to_string())
                 .filter(|d| !d.is_empty()),
             created_at: Utc::now().to_rfc3339(),
+            load_balancing_mode: None,
+            invert_priority: None,
         };
         inner.entries.insert(group.name.clone(), group.clone());
         self.save_locked(&inner);
@@ -162,6 +170,66 @@ impl GroupManager {
         let cloned = entry.clone();
         self.save_locked(&inner);
         Ok(cloned)
+    }
+
+    /// 更新分组级调度覆盖。`reset_*` 为 true 时恢复为继承全局。
+    pub fn update_dispatch_mode(
+        &self,
+        name: &str,
+        load_balancing_mode: Option<String>,
+        reset_load_balancing_mode: bool,
+        invert_priority: Option<bool>,
+        reset_invert_priority: bool,
+    ) -> anyhow::Result<Group> {
+        let mut inner = self.inner.write();
+        let entry = inner
+            .entries
+            .get_mut(name)
+            .ok_or_else(|| anyhow::anyhow!("分组不存在: {}", name))?;
+
+        if reset_load_balancing_mode {
+            entry.load_balancing_mode = None;
+        } else if let Some(m) = load_balancing_mode {
+            let m = m.trim();
+            if m.is_empty() {
+                entry.load_balancing_mode = None;
+            } else if matches!(m, "priority" | "balanced" | "least_conn") {
+                entry.load_balancing_mode = Some(m.to_string());
+            } else {
+                anyhow::bail!("不支持的负载均衡模式: {}", m);
+            }
+        }
+
+        if reset_invert_priority {
+            entry.invert_priority = None;
+        } else if invert_priority.is_some() {
+            entry.invert_priority = invert_priority;
+        }
+
+        let cloned = entry.clone();
+        self.save_locked(&inner);
+        Ok(cloned)
+    }
+
+    /// 导出所有带调度覆盖的分组（供 MultiTokenManager 同步）
+    pub fn dispatch_overrides(
+        &self,
+    ) -> std::collections::HashMap<String, crate::kiro::token_manager::GroupDispatchOverride> {
+        self.inner
+            .read()
+            .entries
+            .values()
+            .filter(|g| g.load_balancing_mode.is_some() || g.invert_priority.is_some())
+            .map(|g| {
+                (
+                    g.name.clone(),
+                    crate::kiro::token_manager::GroupDispatchOverride {
+                        load_balancing_mode: g.load_balancing_mode.clone(),
+                        invert_priority: g.invert_priority,
+                    },
+                )
+            })
+            .collect()
     }
 
     /// 改名。返回 `Ok(new_name)`；调用方负责级联更新凭据 / Key 中的引用。
@@ -221,6 +289,8 @@ impl GroupManager {
                         name: trimmed.to_string(),
                         description: None,
                         created_at: now.clone(),
+                        load_balancing_mode: None,
+                        invert_priority: None,
                     },
                 );
                 added += 1;

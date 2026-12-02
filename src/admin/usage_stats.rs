@@ -6,7 +6,7 @@
 //!
 //! 启动时扫描历史 JSONL 文件重建聚合，保证重启后趋势图不丢数据。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -22,6 +22,8 @@ const RETENTION_DAYS: i64 = 31;
 const HOUR_BUCKETS: usize = 24 * 31;
 /// 天桶数量（31 天）
 const DAY_BUCKETS: usize = 31;
+/// 凭据活跃度里 RPM 的统计窗口（秒）
+const RPM_WINDOW_SECS: i64 = 60;
 
 /// 单次请求的用量记录（与 JSONL 一行一一对应）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,6 +232,8 @@ struct AggregatorInner {
     hour_buckets: Vec<BucketEntry>,
     /// 天桶（按本地日期），最近 31 天
     day_buckets: Vec<BucketEntry>,
+    /// 最近 60 秒按秒聚合的「已完成请求数」：秒级时间戳 → 凭据 → 次数
+    recent_credential_calls: BTreeMap<i64, HashMap<u64, u64>>,
 }
 
 /// 预设聚合查询时间范围
@@ -323,7 +327,32 @@ pub struct CredentialDistribution {
     pub calls: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub cache_read_tokens: u64,
     pub errors: u64,
+    pub credits: f64,
+}
+
+/// 凭据活跃度：今日已完成请求数 + 最近 60 秒已完成请求数
+#[derive(Debug, Default, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialActivity {
+    pub today_calls: u64,
+    pub rpm: u64,
+}
+
+/// 入口 Key 分布
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyDistribution {
+    pub key_id: u64,
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub errors: u64,
+    pub credits: f64,
 }
 
 /// 概览：今日 + 累计
@@ -349,6 +378,7 @@ impl UsageAggregator {
             inner: parking_lot::RwLock::new(AggregatorInner {
                 hour_buckets: Vec::new(),
                 day_buckets: Vec::new(),
+                recent_credential_calls: BTreeMap::new(),
             }),
         }
     }
@@ -406,9 +436,13 @@ impl UsageAggregator {
 
     /// 接收一条记录并落入对应桶
     pub fn ingest(&self, rec: &UsageRecord) {
+        self.ingest_at(rec, Utc::now());
+    }
+
+    fn ingest_at(&self, rec: &UsageRecord, now: DateTime<Utc>) {
         let dt: DateTime<Utc> = match DateTime::parse_from_rfc3339(&rec.ts) {
             Ok(d) => d.with_timezone(&Utc),
-            Err(_) => Utc::now(),
+            Err(_) => now,
         };
         let local = dt.with_timezone(&Local);
 
@@ -428,6 +462,97 @@ impl UsageAggregator {
 
         upsert_bucket(&mut inner.hour_buckets, hour_ts, rec, HOUR_BUCKETS);
         upsert_bucket(&mut inner.day_buckets, day_ts, rec, DAY_BUCKETS);
+
+        // RPM 窗口：只保留最近 60 秒，历史重建或未来时间戳不计入
+        let now_ts = now.timestamp();
+        let cutoff = now_ts - RPM_WINDOW_SECS;
+        inner.recent_credential_calls.retain(|ts, _| *ts > cutoff);
+        let request_ts = dt.timestamp();
+        if rec.credential_id != 0 && request_ts > cutoff && request_ts <= now_ts {
+            *inner
+                .recent_credential_calls
+                .entry(request_ts)
+                .or_default()
+                .entry(rec.credential_id)
+                .or_default() += 1;
+        }
+    }
+
+    /// 每个凭据今日（本地 0 点起）和最近 60 秒的已完成请求数
+    pub fn query_credential_activity(&self) -> HashMap<u64, CredentialActivity> {
+        self.query_credential_activity_at(Utc::now())
+    }
+
+    fn query_credential_activity_at(&self, now: DateTime<Utc>) -> HashMap<u64, CredentialActivity> {
+        let inner = self.inner.read();
+        let today = now.with_timezone(&Local).date_naive();
+        let mut activity: HashMap<u64, CredentialActivity> = HashMap::new();
+        for bucket in &inner.day_buckets {
+            let is_today = DateTime::from_timestamp(bucket.ts, 0)
+                .is_some_and(|start| start.with_timezone(&Local).date_naive() == today);
+            if is_today {
+                for (id, stats) in &bucket.by_credential {
+                    activity.entry(*id).or_default().today_calls += stats.calls;
+                }
+            }
+        }
+        let now_ts = now.timestamp();
+        for counts in inner
+            .recent_credential_calls
+            .range((now_ts - RPM_WINDOW_SECS + 1)..=now_ts)
+            .map(|(_, c)| c)
+        {
+            for (id, calls) in counts {
+                activity.entry(*id).or_default().rpm += calls;
+            }
+        }
+        activity
+    }
+
+    /// 入口 Key 分布（可按凭据白名单过滤）
+    pub fn query_by_key(
+        &self,
+        window: StatsQueryWindow,
+        cred_filter: Option<&std::collections::HashSet<u64>>,
+    ) -> Vec<KeyDistribution> {
+        let inner = self.inner.read();
+        let buckets = select_buckets(&inner, window.granularity);
+        let mut acc: HashMap<u64, BucketStats> = HashMap::new();
+        for b in buckets.iter().filter(|b| bucket_in_window(b, window)) {
+            match cred_filter {
+                None => {
+                    for (key_id, stats) in &b.by_key {
+                        acc.entry(*key_id).or_default().add_stats(stats);
+                    }
+                }
+                Some(allow) => {
+                    for (key_id, group) in &b.by_key_credential {
+                        let entry = acc.entry(*key_id).or_default();
+                        for (cid, cs) in group {
+                            if allow.contains(cid) {
+                                entry.add_stats(cs);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut out: Vec<KeyDistribution> = acc
+            .into_iter()
+            .filter(|(_, s)| s.calls > 0)
+            .map(|(key_id, s)| KeyDistribution {
+                key_id,
+                calls: s.calls,
+                input_tokens: s.input_tokens,
+                output_tokens: s.output_tokens,
+                cache_creation_tokens: s.cache_creation_tokens,
+                cache_read_tokens: s.cache_read_tokens,
+                errors: s.errors,
+                credits: s.credits,
+            })
+            .collect();
+        out.sort_by(|a, b| b.calls.cmp(&a.calls).then(a.key_id.cmp(&b.key_id)));
+        out
     }
 
     /// 时序数据查询
@@ -529,11 +654,7 @@ impl UsageAggregator {
                         continue;
                     }
                 }
-                let entry = acc.entry(*id).or_default();
-                entry.input_tokens += stats.input_tokens;
-                entry.output_tokens += stats.output_tokens;
-                entry.calls += stats.calls;
-                entry.errors += stats.errors;
+                acc.entry(*id).or_default().add_stats(stats);
             }
         }
         let mut out: Vec<CredentialDistribution> = acc
@@ -543,7 +664,10 @@ impl UsageAggregator {
                 calls: stats.calls,
                 input_tokens: stats.input_tokens,
                 output_tokens: stats.output_tokens,
+                cache_creation_tokens: stats.cache_creation_tokens,
+                cache_read_tokens: stats.cache_read_tokens,
                 errors: stats.errors,
+                credits: stats.credits,
             })
             .collect();
         out.sort_by(|a, b| b.calls.cmp(&a.calls));
@@ -715,6 +839,68 @@ mod tests {
     fn parse_log_filename() {
         assert!(parse_usage_log_filename("usage_log.2026-05-22.jsonl").is_some());
         assert!(parse_usage_log_filename("foo.bar").is_none());
+    }
+
+    fn rec_at(ts: DateTime<Utc>, key_id: u64, cred: u64, status: &str) -> UsageRecord {
+        UsageRecord {
+            ts: ts.to_rfc3339(),
+            key_id,
+            credential_id: cred,
+            model: "m".to_string(),
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_creation_tokens: 2,
+            cache_read_tokens: 30,
+            credits: 0.5,
+            duration_ms: 1,
+            status: status.to_string(),
+        }
+    }
+
+    #[test]
+    fn credential_activity_counts_recent_and_today() {
+        let agg = UsageAggregator::new();
+        let now = Utc::now();
+        for (age, status) in [(0, "success"), (0, "error"), (59, "success"), (61, "success")] {
+            agg.ingest_at(&rec_at(now - Duration::seconds(age), 1, 7, status), now);
+        }
+        // credential_id = 0（未到上游）不计
+        agg.ingest_at(&rec_at(now, 1, 0, "error"), now);
+        let act = agg.query_credential_activity_at(now);
+        let a = act.get(&7).copied().unwrap_or_default();
+        assert_eq!(a.rpm, 3, "60 秒窗口内 3 条");
+        assert!(a.today_calls >= 3);
+        assert!(!act.contains_key(&0));
+        // 一分钟后 RPM 归零
+        let later = now + Duration::seconds(61);
+        assert_eq!(agg.query_credential_activity_at(later).get(&7).map(|a| a.rpm), Some(0));
+    }
+
+    #[test]
+    fn by_key_and_by_credential_carry_cache_fields() {
+        let agg = UsageAggregator::new();
+        let now = Utc::now();
+        agg.ingest(&rec_at(now, 1, 7, "success"));
+        agg.ingest(&rec_at(now, 2, 8, "error"));
+        agg.ingest(&rec_at(now, 1, 8, "success"));
+        let window = StatsQueryWindow::preset(Range::Last24h, StatsGranularity::Hour);
+
+        let by_key = agg.query_by_key(window, None);
+        assert_eq!(by_key.len(), 2);
+        assert_eq!(by_key[0].key_id, 1);
+        assert_eq!(by_key[0].calls, 2);
+        assert_eq!(by_key[0].cache_read_tokens, 60);
+        assert!((by_key[0].credits - 1.0).abs() < 1e-9);
+
+        let allow: std::collections::HashSet<u64> = [8].into_iter().collect();
+        let filtered = agg.query_by_key(window, Some(&allow));
+        assert_eq!(filtered.iter().map(|k| k.calls).sum::<u64>(), 2);
+
+        let by_cred = agg.query_by_credential(window, None, None);
+        let c8 = by_cred.iter().find(|c| c.credential_id == 8).unwrap();
+        assert_eq!(c8.cache_creation_tokens, 4);
+        assert_eq!(c8.cache_read_tokens, 60);
+        assert_eq!(c8.errors, 1);
     }
 
     #[test]

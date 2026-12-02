@@ -24,6 +24,8 @@ function outcomeStyle(outcome: string | null): {
   switch (outcome) {
     case "quota_exhausted":
       return { label: "额度耗尽", variant: "warning" };
+    case "local_rate_limited":
+      return { label: "本地限流", variant: "outline" }
     case "account_throttled":
       return { label: "账号风控", variant: "warning" };
     case "auth_failed":

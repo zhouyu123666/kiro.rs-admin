@@ -23,6 +23,12 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { Checkbox } from '@/components/ui/checkbox'
+import { Switch } from '@/components/ui/switch'
+import {
+  useProxyFailoverConfig,
+  useSetProxyFailoverConfig,
+  useRotateCredentialProxies,
+} from '@/hooks/use-credentials'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   getProxyPool,
@@ -40,7 +46,7 @@ import {
   type ProxyBalancingMode,
 } from '@/api/credentials'
 import { extractErrorMessage, maskProxyUrl } from '@/lib/utils'
-import type { ProxyPoolEntry } from '@/types/api'
+import type { ProxyPoolEntry, ProxyRotationResponse } from '@/types/api'
 
 interface ProxyPoolDialogProps {
   open: boolean
@@ -429,6 +435,8 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy }: ProxyPool
             </div>
           </div>
 
+          <ProxyFailoverSection />
+
           {/* 单条添加 */}
           {!showBatch && (
             <form onSubmit={handleAdd} className="flex gap-2">
@@ -751,5 +759,79 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy }: ProxyPool
         </div>
       </DialogContent>
     </Dialog>
+  )
+}
+
+function describeRotation(r: ProxyRotationResponse): string {
+  const parts = [
+    r.rotated > 0 ? `轮换 ${r.rotated}` : '',
+    r.switchedToDirect > 0 ? `回退直连 ${r.switchedToDirect}` : '',
+    r.restoredToProxy > 0 ? `恢复代理 ${r.restoredToProxy}` : '',
+    r.unresolved > 0 ? `无可用代理 ${r.unresolved}` : '',
+  ].filter(Boolean)
+  return parts.length > 0 ? parts.join('，') : '无需调整'
+}
+
+/** 凭据代理故障转移：自动轮换、直连回退开关和立即轮换按钮 */
+function ProxyFailoverSection() {
+  const { data, isLoading } = useProxyFailoverConfig()
+  const { mutate: save, isPending: saving } = useSetProxyFailoverConfig()
+  const { mutate: rotate, isPending: rotating } = useRotateCredentialProxies()
+
+  const update = (patch: { autoRotateEnabled?: boolean; directFallbackEnabled?: boolean }) =>
+    save(patch, {
+      onSuccess: () => toast.success('代理故障转移配置已保存'),
+      onError: (err) => toast.error(`保存失败: ${extractErrorMessage(err)}`),
+    })
+
+  const busy = isLoading || saving
+  return (
+    <div className="rounded-md border p-3 space-y-2">
+      <div className="flex items-center justify-between gap-3">
+        <div className="text-sm font-medium">凭据代理故障转移</div>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={rotating}
+          onClick={() =>
+            rotate(undefined, {
+              onSuccess: (r) => toast.success(`代理轮换完成：${describeRotation(r)}`),
+              onError: (err) => toast.error(`轮换失败: ${extractErrorMessage(err)}`),
+            })
+          }
+          title="按代理池最近一次健康检查结果，立即调整凭据代理"
+        >
+          <Shuffle className="h-3.5 w-3.5 mr-1" />
+          {rotating ? '轮换中…' : '立即轮换'}
+        </Button>
+      </div>
+      <label className="flex items-center justify-between gap-3 text-xs">
+        <span>
+          <span className="font-medium text-foreground">自动轮换</span>
+          <span className="block text-muted-foreground">
+            健康检查发现凭据的代理全部不可用时，自动换到其它可用代理
+          </span>
+        </span>
+        <Switch
+          checked={data?.autoRotateEnabled ?? true}
+          disabled={busy}
+          onCheckedChange={(v) => update({ autoRotateEnabled: v })}
+        />
+      </label>
+      <label className="flex items-center justify-between gap-3 text-xs">
+        <span>
+          <span className="font-medium text-foreground">无可用代理时回退直连</span>
+          <span className="block text-muted-foreground">
+            关闭时保持原代理配置；开启后改为直连，代理恢复后自动改回
+          </span>
+        </span>
+        <Switch
+          checked={data?.directFallbackEnabled ?? false}
+          disabled={busy}
+          onCheckedChange={(v) => update({ directFallbackEnabled: v })}
+        />
+      </label>
+    </div>
   )
 }

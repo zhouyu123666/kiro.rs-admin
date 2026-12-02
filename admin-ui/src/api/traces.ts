@@ -25,6 +25,10 @@ export async function getTraces(query: TraceQuery): Promise<TracePage> {
   if (query.model) params.model = query.model
   if (query.group) params.group = query.group
   if (query.onlyFailed) params.onlyFailed = 'true'
+  if (query.sessionId) params.sessionId = query.sessionId
+  if (query.clientIp) params.clientIp = query.clientIp
+  if (query.onlyThinkingAnomaly) params.onlyThinkingAnomaly = 'true'
+  if (query.onlyRefusal) params.onlyRefusal = 'true'
   if (query.limit != null) params.limit = String(query.limit)
   if (query.offset != null) params.offset = String(query.offset)
   const { data } = await api.get<TracePage>('/traces', { params })

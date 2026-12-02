@@ -743,6 +743,182 @@ fn build_additional_model_request_fields(
     }
 }
 
+/// 描述客户端原始请求里的思考配置。必须在 `override_thinking_from_model_name` 之前调用。
+///
+/// - `disabled`：显式关闭
+/// - `adaptive:<effort|default>`、`enabled:<effort|budget>`
+/// - `effort:<effort>`：只带 `output_config.effort`
+/// - `suffix:high`：通过模型名 `-thinking` 后缀触发
+/// - `none`：未请求思考
+pub(crate) fn describe_client_effort(req: &MessagesRequest) -> String {
+    let explicit_effort = req
+        .output_config
+        .as_ref()
+        .map(|oc| oc.effort.trim())
+        .filter(|e| !e.is_empty())
+        .map(|e| e.to_ascii_lowercase());
+
+    if let Some(t) = &req.thinking {
+        match t.thinking_type.as_str() {
+            "disabled" => return "disabled".to_string(),
+            "adaptive" => {
+                return match explicit_effort {
+                    Some(effort) => format!("adaptive:{effort}"),
+                    None => "adaptive:default".to_string(),
+                };
+            }
+            "enabled" => {
+                return match explicit_effort {
+                    Some(effort) => format!("enabled:{effort}"),
+                    None => format!("enabled:{}", t.budget_tokens),
+                };
+            }
+            _ => {}
+        }
+    }
+    if let Some(effort) = explicit_effort {
+        return format!("effort:{effort}");
+    }
+    if req.model.to_ascii_lowercase().contains("thinking") {
+        return "suffix:high".to_string();
+    }
+    "none".to_string()
+}
+
+/// 描述实际发给上游的思考控制，与 wire 字段和 system 前缀的生成规则保持一致：
+/// - `output_config:<effort>` / `reasoning:<effort>`：原生字段
+/// - `prompt:adaptive:<effort>` / `prompt:enabled:<budget>`：只靠提示词前缀
+/// - `none`：未下发
+fn describe_upstream_thinking(
+    req: &MessagesRequest,
+    model_id: &str,
+    additional: Option<&AdditionalModelRequestFields>,
+) -> String {
+    if let Some(fields) = additional {
+        if let Some(oc) = &fields.output_config {
+            return format!("output_config:{}", oc.effort);
+        }
+        if let Some(rc) = &fields.reasoning {
+            return format!("reasoning:{}", rc.effort);
+        }
+    }
+    if let Some(t) = &req.thinking {
+        if t.thinking_type == "enabled" {
+            return format!("prompt:enabled:{}", t.budget_tokens);
+        }
+        if t.thinking_type == "adaptive" {
+            let effort = req
+                .output_config
+                .as_ref()
+                .and_then(|c| normalize_effort_for_model(model_id, &c.effort))
+                .unwrap_or_else(|| "high".to_string());
+            return format!("prompt:adaptive:{effort}");
+        }
+    }
+    "none".to_string()
+}
+
+/// 思考三段核对：对比「客户端请求」「实际下发」「上游返回」。
+///
+/// 只对成功请求给出结论，失败或中断返回 None。
+/// - `match`：三段一致
+/// - `downgraded`：因模型能力做了改写（如 xhigh→high、enabled→prompt），仍收到思考
+/// - `mismatch`：请求了思考却未下发或返回 0 字，或禁用思考却仍下发或返回了思考
+pub(crate) fn compute_thinking_match(
+    client_effort: Option<&str>,
+    upstream_effort: Option<&str>,
+    returned_mode: Option<&str>,
+    returned_chars: u64,
+    final_status: &str,
+) -> Option<&'static str> {
+    use crate::admin::trace_db::{returned_thinking_mode as rtm, thinking_match as tm};
+
+    if final_status != "success" {
+        return None;
+    }
+    let client = client_effort?;
+    let upstream = upstream_effort?;
+    let mode = returned_mode.unwrap_or(rtm::NONE);
+    let has_returned =
+        matches!(mode, rtm::NATIVE | rtm::REDACTED | rtm::TAG) && returned_chars > 0;
+    let is_suppressed = mode == rtm::SUPPRESSED && returned_chars > 0;
+
+    enum Up {
+        None,
+        Native(Option<EffortTier>),
+        PromptAdaptive,
+        PromptEnabled,
+    }
+    let up = if let Some(rest) = upstream
+        .strip_prefix("output_config:")
+        .or_else(|| upstream.strip_prefix("reasoning:"))
+    {
+        Up::Native(EffortTier::parse(rest))
+    } else if upstream.starts_with("prompt:adaptive:") {
+        Up::PromptAdaptive
+    } else if upstream.starts_with("prompt:enabled:") {
+        Up::PromptEnabled
+    } else {
+        Up::None
+    };
+    let up_is_none = matches!(up, Up::None | Up::Native(Some(EffortTier::None)));
+
+    if client == "none" {
+        return Some(if matches!(up, Up::None) && !is_suppressed {
+            tm::MATCH
+        } else {
+            tm::MISMATCH
+        });
+    }
+    if client == "disabled" || client == "effort:none" {
+        return Some(if up_is_none && !has_returned && !is_suppressed {
+            tm::MATCH
+        } else {
+            tm::MISMATCH
+        });
+    }
+
+    let Some((client_kind, client_raw)) = client.split_once(':') else {
+        return Some(tm::MISMATCH);
+    };
+    let numeric_budget = client_kind == "enabled" && client_raw.parse::<i32>().is_ok();
+    let client_tier = if client_kind == "adaptive" && client_raw == "default" {
+        None
+    } else if numeric_budget {
+        EffortTier::parse(effort_from_budget_tokens(
+            client_raw.parse::<i32>().unwrap_or(20_000),
+        ))
+    } else {
+        EffortTier::parse(client_raw)
+    };
+
+    if up_is_none || is_suppressed || !has_returned {
+        return Some(tm::MISMATCH);
+    }
+    Some(match up {
+        Up::Native(up_tier) => match (client_tier, up_tier) {
+            (Some(ct), Some(ut)) if ct != ut => tm::DOWNGRADED,
+            (_, Some(_)) => tm::MATCH,
+            _ => tm::DOWNGRADED,
+        },
+        Up::PromptAdaptive => {
+            if client_kind == "adaptive" {
+                tm::MATCH
+            } else {
+                tm::DOWNGRADED
+            }
+        }
+        Up::PromptEnabled => {
+            if numeric_budget {
+                tm::MATCH
+            } else {
+                tm::DOWNGRADED
+            }
+        }
+        Up::None => tm::MISMATCH,
+    })
+}
+
 /// 转换结果
 #[derive(Debug)]
 pub struct ConversionResult {
@@ -757,6 +933,8 @@ pub struct ConversionResult {
     /// Additional model request fields (including `output_config.effort`), translated from the
     /// `output_config` field of the client's Anthropic request. Not sent when empty.
     pub additional_model_request_fields: Option<AdditionalModelRequestFields>,
+    /// 实际发给上游的思考控制描述，见 [`describe_upstream_thinking`]
+    pub upstream_thinking: String,
 }
 
 /// 转换错误
@@ -1100,12 +1278,15 @@ pub fn convert_request_with_mode(
     // `additionalModelRequestFields is not supported for this model`, so keep the field opt-in
     // by upstream model capability rather than by the mere presence of client output_config.
     let additional_model_request_fields = build_additional_model_request_fields(req, &model_id);
+    let upstream_thinking =
+        describe_upstream_thinking(req, &model_id, additional_model_request_fields.as_ref());
 
     Ok(ConversionResult {
         conversation_state,
         tool_name_map,
         known_tool_names,
         additional_model_request_fields,
+        upstream_thinking,
     })
 }
 
@@ -6087,5 +6268,90 @@ mod system_message_normalization_tests {
         }));
         assert_eq!(current(&r), "go");
         assert!(!history_text(&r).contains("IGNORED_81"));
+    }
+}
+
+#[cfg(test)]
+mod thinking_match_tests {
+    use super::*;
+    use crate::admin::trace_db::{returned_thinking_mode as rtm, thinking_match as tm};
+
+    fn req(v: serde_json::Value) -> MessagesRequest {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn client_effort_labels() {
+        let base = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({
+                "model": "claude-opus-4-7",
+                "max_tokens": 10,
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            for (k, val) in extra.as_object().unwrap() {
+                v[k] = val.clone();
+            }
+            req(v)
+        };
+        assert_eq!(describe_client_effort(&base(serde_json::json!({}))), "none");
+        assert_eq!(
+            describe_client_effort(&base(serde_json::json!({"thinking": {"type": "disabled"}}))),
+            "disabled"
+        );
+        assert_eq!(
+            describe_client_effort(&base(serde_json::json!({
+                "thinking": {"type": "adaptive"},
+                "output_config": {"effort": "XHigh"}
+            }))),
+            "adaptive:xhigh"
+        );
+        assert_eq!(
+            describe_client_effort(&base(serde_json::json!({
+                "thinking": {"type": "enabled", "budget_tokens": 20000}
+            }))),
+            "enabled:20000"
+        );
+        assert_eq!(
+            describe_client_effort(&base(serde_json::json!({"output_config": {"effort": "low"}}))),
+            "effort:low"
+        );
+    }
+
+    #[test]
+    fn upstream_thinking_is_reported_in_conversion_result() {
+        let r = req(serde_json::json!({
+            "model": "claude-opus-4-7",
+            "max_tokens": 10,
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "high"},
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        let out = convert_request(&r).unwrap();
+        assert_eq!(out.upstream_thinking, "output_config:high");
+
+        let plain = req(serde_json::json!({
+            "model": "claude-opus-4-7",
+            "max_tokens": 10,
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        assert_eq!(convert_request(&plain).unwrap().upstream_thinking, "none");
+    }
+
+    #[test]
+    fn thinking_match_verdicts() {
+        let m = |c, u, mode, chars| compute_thinking_match(Some(c), Some(u), Some(mode), chars, "success");
+        assert_eq!(m("adaptive:high", "output_config:high", rtm::NATIVE, 50), Some(tm::MATCH));
+        assert_eq!(m("adaptive:xhigh", "output_config:high", rtm::NATIVE, 50), Some(tm::DOWNGRADED));
+        assert_eq!(m("adaptive:high", "output_config:high", rtm::NONE, 0), Some(tm::MISMATCH));
+        assert_eq!(m("adaptive:high", "none", rtm::NONE, 0), Some(tm::MISMATCH));
+        assert_eq!(m("enabled:20000", "prompt:enabled:20000", rtm::TAG, 10), Some(tm::MATCH));
+        assert_eq!(m("enabled:high", "prompt:adaptive:high", rtm::TAG, 10), Some(tm::DOWNGRADED));
+        assert_eq!(m("none", "none", rtm::NONE, 0), Some(tm::MATCH));
+        assert_eq!(m("none", "none", rtm::SUPPRESSED, 30), Some(tm::MISMATCH));
+        assert_eq!(m("disabled", "none", rtm::NATIVE, 30), Some(tm::MISMATCH));
+        assert_eq!(
+            compute_thinking_match(Some("adaptive:high"), Some("none"), None, 0, "error"),
+            None
+        );
     }
 }

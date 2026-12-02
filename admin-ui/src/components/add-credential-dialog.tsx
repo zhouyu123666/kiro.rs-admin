@@ -48,6 +48,7 @@ export function AddCredentialDialog({ open, onOpenChange }: AddCredentialDialogP
   const [groups, setGroups] = useState<string[]>([])
   const [sourceChannel, setSourceChannel] = useState('')
   const [rpmLimit, setRpmLimit] = useState('10')
+  const [loadFactor, setLoadFactor] = useState('10')
 
   const groupOptions = useGroupOptions()
 
@@ -72,6 +73,7 @@ export function AddCredentialDialog({ open, onOpenChange }: AddCredentialDialogP
     setGroups([])
     setSourceChannel('')
     setRpmLimit('10')
+    setLoadFactor('10')
   }
 
   const isApiKey = authMethod === 'api_key'
@@ -124,6 +126,7 @@ export function AddCredentialDialog({ open, onOpenChange }: AddCredentialDialogP
         groups: groups,
         sourceChannel: sourceChannel.trim() || undefined,
         rpmLimit: rpmLimit.trim() === '' ? undefined : Number(rpmLimit),
+        loadFactor: loadFactor.trim() === '' ? undefined : Number(loadFactor),
       },
       {
         onSuccess: (data) => {
@@ -247,6 +250,25 @@ export function AddCredentialDialog({ open, onOpenChange }: AddCredentialDialogP
               />
               <p className="text-xs text-muted-foreground">
                 滑动窗口每分钟最多请求数。默认 10；填 0 表示不限速。
+              </p>
+            </div>
+
+            {/* 均衡负载因子 */}
+            <div className="space-y-2">
+              <label htmlFor="loadFactor" className="text-sm font-medium">
+                负载因子
+              </label>
+              <Input
+                id="loadFactor"
+                type="number"
+                min={1}
+                placeholder="10"
+                value={loadFactor}
+                onChange={(e) => setLoadFactor(e.target.value)}
+                disabled={isPending}
+              />
+              <p className="text-xs text-muted-foreground">
+                均衡负载模式按此权重分配请求，默认 10。填 20 的账号分到的请求约为默认的 2 倍。
               </p>
             </div>
 

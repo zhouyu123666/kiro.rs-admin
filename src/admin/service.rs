@@ -26,7 +26,13 @@ use super::error::AdminServiceError;
 use super::proxy_pool::{GetUrlResult, ProxyPoolManager};
 use super::types::{
     AccountThrottleConfigResponse, SessionAffinityConfigResponse, SetSessionAffinityConfigRequest,
-    AccountUsageItem, AccountsUsageResponse, AddCredentialRequest,
+    CacheMeteringConfigResponse, SetCacheMeteringConfigRequest,
+    CustomHeadersConfigResponse, SetCustomHeadersRequest,
+    ModelApiRetryConfigResponse, SelfHealConfigResponse, SetModelApiRetryConfigRequest,
+    SetSelfHealConfigRequest, SetUpstreamTimeoutsConfigRequest, UpstreamTimeoutsConfigResponse,
+    AccountUsageItem, AccountsUsageResponse, AddCredentialRequest, AuditSuspendedRequest,
+    AuditSuspendedResponse, ProxyFailoverConfigResponse, ProxyRotationResponse,
+    SetProxyFailoverConfigRequest,
     AddCredentialResponse, AssignProxyRequest, AssignRoundRobinResponse, AvailableModelItem,
     AvailableModelsResponse, BalanceResponse, BatchAddProxyRequest, BatchImportEvent,
     CheckRateLimitRequest, CompleteSocialLoginRequest, CredentialResponseTestResponse,
@@ -207,6 +213,12 @@ pub struct AdminService {
     usage_recorder: Option<crate::admin::usage_stats::SharedRecorder>,
     /// 与 Anthropic 路由共享的 KiroProvider，用于 Admin 显式响应测试。
     kiro_provider: Option<Arc<KiroProvider>>,
+    /// 与 Anthropic 路由共享的缓存计量表（运行时开关 + 统计）
+    cache_meter: Option<crate::anthropic::cache_metering::SharedCacheMeter>,
+    /// 与 Anthropic 路由共享的自定义响应头规则
+    custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
+    /// 串行化自定义响应头的「持久化 + 热更新」
+    custom_headers_update_lock: Mutex<()>,
 }
 
 /// Social 登录会话状态
@@ -541,6 +553,9 @@ impl AdminService {
             trace_store: None,
             usage_recorder: None,
             kiro_provider: None,
+            cache_meter: None,
+            custom_headers: None,
+            custom_headers_update_lock: Mutex::new(()),
         };
 
         // 后台任务：每 5 分钟清理过期的登录会话，防止内存泄漏
@@ -577,6 +592,24 @@ impl AdminService {
         self
     }
 
+    /// 注入与业务 API 共享的缓存计量表。
+    pub fn with_cache_meter(
+        mut self,
+        cache_meter: crate::anthropic::cache_metering::SharedCacheMeter,
+    ) -> Self {
+        self.cache_meter = Some(cache_meter);
+        self
+    }
+
+    /// 注入与业务 API 共享的自定义响应头管理器。
+    pub fn with_custom_headers(
+        mut self,
+        custom_headers: crate::model::custom_headers::CustomHeadersManager,
+    ) -> Self {
+        self.custom_headers = Some(custom_headers);
+        self
+    }
+
     /// 注入与业务 API 共享的 KiroProvider。
     pub fn with_kiro_provider(mut self, provider: Arc<KiroProvider>) -> Self {
         self.kiro_provider = Some(provider);
@@ -609,6 +642,9 @@ impl AdminService {
                     id: entry.id,
                     priority: entry.priority,
                     rpm_limit: entry.rpm_limit,
+                    load_factor: entry.load_factor,
+                    created_at: entry.created_at.clone(),
+                    in_flight: entry.in_flight,
                     rpm_current: entry.rpm_current,
                     disabled: entry.disabled,
                     failure_count: entry.failure_count,
@@ -731,6 +767,79 @@ impl AdminService {
     ///
     /// 数据来源是 `balance_cache`，所以前端在调用前最好先触发一次"查询信息"
     /// 或等待后台调度器完成首次刷新。返回 (禁用数量, 跳过数量, 已超额未禁用名单)。
+    pub fn audit_suspended_credentials(
+        &self,
+        req: Option<AuditSuspendedRequest>,
+    ) -> Result<AuditSuspendedResponse, AdminServiceError> {
+        let trace_store = self.trace_store.as_ref().ok_or_else(|| {
+            AdminServiceError::InternalError("未启用链路追踪存储，无法查询历史日志".to_string())
+        })?;
+        let req = req.unwrap_or_default();
+        let only_disabled = req.only_disabled.unwrap_or(true);
+        let requested: Option<HashSet<u64>> = req
+            .credential_ids
+            .filter(|ids| !ids.is_empty())
+            .map(|ids| ids.into_iter().collect());
+
+        let snapshot = self.token_manager.snapshot();
+        let candidates: HashSet<u64> = snapshot
+            .entries
+            .iter()
+            .filter(|e| {
+                (!only_disabled || e.disabled)
+                    && requested.as_ref().is_none_or(|ids| ids.contains(&e.id))
+            })
+            .map(|e| e.id)
+            .collect();
+        let scanned_count = candidates.len();
+        if candidates.is_empty() {
+            return Ok(AuditSuspendedResponse {
+                scanned_count: 0,
+                banned_count: 0,
+                updated_count: 0,
+                updated_ids: Vec::new(),
+                banned_ids: Vec::new(),
+            });
+        }
+
+        let logs = trace_store.query_credential_error_logs().map_err(|e| {
+            AdminServiceError::InternalError(format!("查询封禁历史日志失败: {e}"))
+        })?;
+        let mut banned: HashSet<u64> = HashSet::new();
+        for (cred_id, outcome, snippet) in logs {
+            if !candidates.contains(&cred_id) || banned.contains(&cred_id) {
+                continue;
+            }
+            let hit = outcome == crate::admin::trace_db::outcome::ACCOUNT_SUSPENDED
+                || snippet.as_deref().is_some_and(|body| {
+                    crate::kiro::endpoint::default_is_account_suspended(body)
+                        || self.token_manager.matches_suspended_ban_keywords(body)
+                });
+            if hit {
+                banned.insert(cred_id);
+            }
+        }
+        let mut banned_ids: Vec<u64> = banned.into_iter().collect();
+        banned_ids.sort_unstable();
+        let updated_ids = self
+            .token_manager
+            .batch_mark_suspended(&banned_ids)
+            .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+        tracing::info!(
+            "历史日志排查封号完成: 扫描 {} 个凭据，命中 {} 个，新标记 {} 个为 Suspended",
+            scanned_count,
+            banned_ids.len(),
+            updated_ids.len()
+        );
+        Ok(AuditSuspendedResponse {
+            scanned_count,
+            banned_count: banned_ids.len(),
+            updated_count: updated_ids.len(),
+            updated_ids,
+            banned_ids,
+        })
+    }
+
     pub fn disable_quota_exceeded(&self) -> QuotaExceededResult {
         let snapshot = self.token_manager.snapshot();
         let current_id = snapshot.current_id;
@@ -1043,6 +1152,10 @@ impl AdminService {
     /// - 之后按 `interval` 周期循环刷新
     /// - 调用方持有 `Arc<Self>` 即可，任务在后台 tokio runtime 上运行
     pub fn start_balance_refresher(self: &Arc<Self>, interval: std::time::Duration) {
+        if interval.is_zero() {
+            tracing::info!("余额后台刷新已关闭（balanceRefreshIntervalSecs = 0）");
+            return;
+        }
         let svc = Arc::clone(self);
         tokio::spawn(async move {
             // 启动后稍等片刻，让上游/Token Manager 准备就绪
@@ -1073,7 +1186,7 @@ impl AdminService {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             loop {
                 let started = std::time::Instant::now();
-                let summary = svc.proxy_pool.check_all().await;
+                let summary = svc.check_all_proxies().await;
                 tracing::info!(
                     "代理池健康检查完成：健康 {}，异常 {}，本轮自动禁用 {}，耗时 {:.1}s",
                     summary.healthy,
@@ -1081,6 +1194,16 @@ impl AdminService {
                     summary.auto_disabled,
                     started.elapsed().as_secs_f32()
                 );
+                let r = &summary.rotation;
+                if r.rotated + r.switched_to_direct + r.restored_to_proxy + r.unresolved > 0 {
+                    tracing::info!(
+                        "凭据代理自动轮换：轮换 {}，回退直连 {}，改回代理 {}，无可用代理 {}",
+                        r.rotated,
+                        r.switched_to_direct,
+                        r.restored_to_proxy,
+                        r.unresolved
+                    );
+                }
                 tokio::time::sleep(interval).await;
             }
         });
@@ -1300,6 +1423,8 @@ impl AdminService {
             scopes: req.scopes,
             priority: req.priority,
             rpm_limit: req.rpm_limit,
+            load_factor: req.load_factor,
+            created_at: Some(chrono::Utc::now().to_rfc3339()),
             region: req.region,
             auth_region: req.auth_region,
             api_region: req.api_region,
@@ -1307,6 +1432,7 @@ impl AdminService {
             email: email.clone(),
             subscription_title: None, // 将在首次获取使用额度时自动更新
             proxy_url: req.proxy_url,
+            proxy_auto_assigned: false,
             proxy_username: req.proxy_username,
             proxy_password: req.proxy_password,
             disabled: false, // 新添加的凭据默认启用
@@ -1447,7 +1573,13 @@ impl AdminService {
                     .map(|v| if v.is_empty() { None } else { Some(v) }),
                 req.rpm_limit,
             )
-            .map_err(|e| self.classify_error(e, id))
+            .map_err(|e| self.classify_error(e, id))?;
+        if let Some(load_factor) = req.load_factor {
+            self.token_manager
+                .set_load_factor(id, load_factor)
+                .map_err(|e| self.classify_error(e, id))?;
+        }
+        Ok(())
     }
 
     /// 删除凭据
@@ -2056,26 +2188,37 @@ impl AdminService {
     pub fn get_load_balancing_mode(&self) -> LoadBalancingModeResponse {
         LoadBalancingModeResponse {
             mode: self.token_manager.get_load_balancing_mode(),
+            invert_priority: self.token_manager.invert_priority(),
         }
     }
 
-    /// 设置负载均衡模式
+    /// 设置负载均衡模式 / 优先级反转
     pub fn set_load_balancing_mode(
         &self,
         req: SetLoadBalancingModeRequest,
     ) -> Result<LoadBalancingModeResponse, AdminServiceError> {
-        // 验证模式值
-        if req.mode != "priority" && req.mode != "balanced" && req.mode != "least_conn" {
+        if let Some(mode) = req.mode.as_deref()
+            && mode != "priority"
+            && mode != "balanced"
+            && mode != "least_conn"
+        {
             return Err(AdminServiceError::InvalidCredential(
                 "mode 必须是 'priority'、'balanced' 或 'least_conn'".to_string(),
             ));
         }
 
-        self.token_manager
-            .set_load_balancing_mode(req.mode.clone())
-            .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+        if let Some(mode) = req.mode {
+            self.token_manager
+                .set_load_balancing_mode(mode)
+                .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+        }
+        if let Some(invert) = req.invert_priority {
+            self.token_manager
+                .set_invert_priority(invert)
+                .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+        }
 
-        Ok(LoadBalancingModeResponse { mode: req.mode })
+        Ok(self.get_load_balancing_mode())
     }
 
     /// 获取代理均衡模式
@@ -2164,6 +2307,195 @@ impl AdminService {
             .set_session_affinity_config(req.enabled, req.ttl_secs)
             .map_err(|e| AdminServiceError::InvalidCredential(e.to_string()))?;
         Ok(self.get_session_affinity_config())
+    }
+
+    /// 获取自愈与封禁识别配置
+    pub fn get_self_heal_config(&self) -> SelfHealConfigResponse {
+        let s = self.token_manager.self_heal_settings();
+        SelfHealConfigResponse {
+            suspended_detection_enabled: s.suspended_detection_enabled,
+            suspended_ban_keywords: s.suspended_ban_keywords,
+            enabled: s.enabled,
+            min_interval_secs: s.min_interval_secs,
+            max_consecutive_rounds: s.max_consecutive_rounds,
+            consecutive_rounds: s.consecutive_rounds,
+            total_count: s.total_count,
+        }
+    }
+
+    /// 更新自愈与封禁识别配置
+    pub fn set_self_heal_config(
+        &self,
+        req: SetSelfHealConfigRequest,
+    ) -> Result<SelfHealConfigResponse, AdminServiceError> {
+        if req.suspended_detection_enabled.is_none()
+            && req.suspended_ban_keywords.is_none()
+            && req.enabled.is_none()
+            && req.min_interval_secs.is_none()
+            && req.max_consecutive_rounds.is_none()
+        {
+            return Err(AdminServiceError::InvalidCredential(
+                "至少提供 suspendedDetectionEnabled、suspendedBanKeywords、enabled、minIntervalSecs、maxConsecutiveRounds 中的一个字段"
+                    .to_string(),
+            ));
+        }
+        self.token_manager
+            .set_self_heal_config(
+                req.suspended_detection_enabled,
+                req.suspended_ban_keywords,
+                req.enabled,
+                req.min_interval_secs,
+                req.max_consecutive_rounds,
+            )
+            .map_err(|e| AdminServiceError::InvalidCredential(e.to_string()))?;
+        Ok(self.get_self_heal_config())
+    }
+
+    /// 获取容量类 429 网关内重试配置
+    pub fn get_model_api_retry_config(&self) -> ModelApiRetryConfigResponse {
+        ModelApiRetryConfigResponse {
+            enabled: self.token_manager.model_api_429_retry_enabled(),
+        }
+    }
+
+    /// 更新容量类 429 网关内重试配置
+    pub fn set_model_api_retry_config(
+        &self,
+        req: SetModelApiRetryConfigRequest,
+    ) -> Result<ModelApiRetryConfigResponse, AdminServiceError> {
+        self.token_manager
+            .set_model_api_429_retry_enabled(req.enabled)
+            .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+        Ok(self.get_model_api_retry_config())
+    }
+
+    /// 获取上游超时配置
+    pub fn get_upstream_timeouts_config(&self) -> UpstreamTimeoutsConfigResponse {
+        let t = self.token_manager.upstream_timeouts();
+        UpstreamTimeoutsConfigResponse {
+            connect_timeout_secs: t.connect_secs,
+            read_timeout_secs: t.read_secs,
+            total_timeout_secs: t.total_secs,
+        }
+    }
+
+    /// 更新上游超时配置（只影响之后新建的上游连接）
+    pub fn set_upstream_timeouts_config(
+        &self,
+        req: SetUpstreamTimeoutsConfigRequest,
+    ) -> Result<UpstreamTimeoutsConfigResponse, AdminServiceError> {
+        if req.connect_timeout_secs.is_none()
+            && req.read_timeout_secs.is_none()
+            && req.total_timeout_secs.is_none()
+        {
+            return Err(AdminServiceError::InvalidCredential(
+                "至少提供 connectTimeoutSecs、readTimeoutSecs、totalTimeoutSecs 中的一个字段"
+                    .to_string(),
+            ));
+        }
+        self.token_manager
+            .set_upstream_timeouts(
+                req.connect_timeout_secs,
+                req.read_timeout_secs,
+                req.total_timeout_secs,
+            )
+            .map_err(|e| AdminServiceError::InvalidCredential(e.to_string()))?;
+        Ok(self.get_upstream_timeouts_config())
+    }
+
+    /// 获取自定义响应头规则
+    pub fn get_custom_headers(&self) -> CustomHeadersConfigResponse {
+        let headers = match &self.custom_headers {
+            Some(mgr) => mgr.get_rules(),
+            None => self.token_manager.config().custom_headers.clone(),
+        };
+        CustomHeadersConfigResponse { headers }
+    }
+
+    /// 整体替换自定义响应头规则：校验 → 持久化 → 热更新
+    pub fn set_custom_headers(
+        &self,
+        req: SetCustomHeadersRequest,
+    ) -> Result<CustomHeadersConfigResponse, AdminServiceError> {
+        let rules = crate::model::custom_headers::validate_rules(req.headers)
+            .map_err(AdminServiceError::InvalidCredential)?;
+        let _guard = self.custom_headers_update_lock.lock();
+        self.persist_custom_headers(&rules)
+            .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+        if let Some(mgr) = &self.custom_headers {
+            mgr.set_rules(rules);
+        }
+        tracing::info!("自定义响应头已更新");
+        Ok(self.get_custom_headers())
+    }
+
+    fn persist_custom_headers(
+        &self,
+        rules: &[crate::model::custom_headers::CustomHeaderRule],
+    ) -> anyhow::Result<()> {
+        use anyhow::Context;
+        let Some(config_path) = self.token_manager.config().config_path() else {
+            tracing::warn!("配置文件路径未知，自定义响应头仅在当前进程生效");
+            return Ok(());
+        };
+        let mut config = crate::model::config::Config::load(config_path)
+            .with_context(|| format!("重新加载配置失败: {}", config_path.display()))?;
+        config.custom_headers = rules.to_vec();
+        config
+            .save()
+            .with_context(|| format!("持久化自定义响应头失败: {}", config_path.display()))
+    }
+
+    /// 获取缓存计量配置与统计
+    pub fn get_cache_metering_config(&self) -> Result<CacheMeteringConfigResponse, AdminServiceError> {
+        let cache = self.cache_meter.as_ref().ok_or_else(|| {
+            AdminServiceError::InternalError("缓存计量未初始化".to_string())
+        })?;
+        Ok(CacheMeteringConfigResponse {
+            enabled: cache.is_enabled(),
+            capacity: cache.capacity(),
+            entries: cache.len(),
+            persist_enabled: cache.persist_enabled(),
+            miss_diagnostics: cache.miss_diagnostics(),
+            stats: cache.stats(),
+        })
+    }
+
+    /// 更新缓存计量开关（仅 enabled 可热切换，容量 / 落盘 / 归因需改配置后重启）
+    pub fn set_cache_metering_config(
+        &self,
+        req: SetCacheMeteringConfigRequest,
+    ) -> Result<CacheMeteringConfigResponse, AdminServiceError> {
+        let cache = self.cache_meter.as_ref().ok_or_else(|| {
+            AdminServiceError::InternalError("缓存计量未初始化".to_string())
+        })?;
+        let Some(enabled) = req.enabled else {
+            return Err(AdminServiceError::InvalidCredential(
+                "需要提供 enabled 字段".to_string(),
+            ));
+        };
+        let prev = cache.is_enabled();
+        cache.set_enabled(enabled);
+        if let Err(e) = self.persist_cache_metering_enabled(enabled) {
+            cache.set_enabled(prev);
+            return Err(AdminServiceError::InternalError(e.to_string()));
+        }
+        tracing::info!("缓存计量开关已更新: enabled={}", enabled);
+        self.get_cache_metering_config()
+    }
+
+    fn persist_cache_metering_enabled(&self, enabled: bool) -> anyhow::Result<()> {
+        use anyhow::Context;
+        let Some(config_path) = self.token_manager.config().config_path() else {
+            tracing::warn!("配置文件路径未知，缓存计量开关仅在当前进程生效");
+            return Ok(());
+        };
+        let mut config = crate::model::config::Config::load(config_path)
+            .with_context(|| format!("重新加载配置失败: {}", config_path.display()))?;
+        config.cache_metering_enabled = enabled;
+        config
+            .save()
+            .with_context(|| format!("持久化缓存计量配置失败: {}", config_path.display()))
     }
 
     /// 获取月度额度重置后自动恢复配置
@@ -2725,11 +3057,135 @@ impl AdminService {
     /// 触发全部代理的健康检查
     pub async fn check_all_proxies(&self) -> ProxyCheckAllResponse {
         let summary = self.proxy_pool.check_all().await;
+        let rotation = self.rotate_unavailable_credential_proxies();
         ProxyCheckAllResponse {
             healthy: summary.healthy,
             unhealthy: summary.unhealthy,
             auto_disabled: summary.auto_disabled,
+            rotation,
         }
+    }
+
+    /// 按代理池最新可用性轮换凭据代理（不重新探测）。
+    ///
+    /// - 凭据的全部代理候选都已登记且不可用：改为池内其它可用代理；没有可用代理时，
+    ///   按直连回退开关决定改为 direct 或保持原配置；
+    /// - 此前被自动回退直连、现在池内已有可用代理：改回代理；
+    /// - 继承全局代理、用户显式直连、或代理未登记的凭据不做改动。
+    fn rotate_unavailable_credential_proxies(&self) -> ProxyRotationResponse {
+        let (auto_rotate, direct_fallback) = self.token_manager.get_proxy_failover_config();
+        let mut result = ProxyRotationResponse::default();
+        if !auto_rotate {
+            return result;
+        }
+        let available = self.proxy_pool.assignable_urls();
+        let mut cursor = 0usize;
+        let mut updates: Vec<(u64, Option<String>, String)> = Vec::new();
+        let mut unresolved_ids: Vec<u64> = Vec::new();
+
+        for (id, disabled, proxy_url, auto_assigned) in self.token_manager.credential_proxy_snapshot() {
+            if disabled {
+                continue;
+            }
+            let Some(raw) = proxy_url.clone() else {
+                continue;
+            };
+            let candidates = ProxyConfig::split_candidates(&raw);
+            let is_direct = candidates.len() == 1
+                && candidates[0].eq_ignore_ascii_case(KiroCredentials::PROXY_DIRECT);
+            if is_direct {
+                if auto_assigned && !available.is_empty() {
+                    let target = available[cursor % available.len()].clone();
+                    cursor += 1;
+                    tracing::info!("凭据 #{} 此前自动回退直连，现改回代理", id);
+                    updates.push((id, proxy_url, target));
+                    result.restored_to_proxy += 1;
+                }
+                continue;
+            }
+            let proxies: Vec<&String> = candidates
+                .iter()
+                .filter(|c| !c.eq_ignore_ascii_case(KiroCredentials::PROXY_DIRECT))
+                .collect();
+            // 候选中含直连兜底，或仍有任意一个代理可用/未登记：不需要轮换
+            if proxies.len() != candidates.len()
+                || proxies.is_empty()
+                || !proxies.iter().all(|u| self.proxy_pool.is_known_unavailable(u))
+            {
+                continue;
+            }
+            let target = (0..available.len()).find_map(|offset| {
+                let index = (cursor + offset) % available.len();
+                (!proxies.iter().any(|u| **u == available[index]))
+                    .then(|| (index, available[index].clone()))
+            });
+            match target {
+                Some((index, url)) => {
+                    cursor = index + 1;
+                    tracing::warn!("凭据 #{} 在用代理不可用，已轮换到其它可用代理", id);
+                    updates.push((id, proxy_url, url));
+                    result.rotated += 1;
+                }
+                None if direct_fallback => {
+                    tracing::warn!("凭据 #{} 在用代理不可用且无其它可用代理，回退直连", id);
+                    updates.push((id, proxy_url, KiroCredentials::PROXY_DIRECT.to_string()));
+                    result.switched_to_direct += 1;
+                }
+                None => {
+                    unresolved_ids.push(id);
+                    result.unresolved += 1;
+                }
+            }
+        }
+
+        if !unresolved_ids.is_empty() {
+            let listed: Vec<String> = unresolved_ids.iter().take(10).map(u64::to_string).collect();
+            tracing::error!(
+                "{} 个启用中的凭据代理不可用且无其它可用代理；直连回退未开启，保持原配置（凭据 #{}{}）",
+                unresolved_ids.len(),
+                listed.join(", #"),
+                if unresolved_ids.len() > 10 { " 等" } else { "" }
+            );
+        }
+        if !updates.is_empty()
+            && let Err(e) = self.token_manager.apply_proxy_rotation(&updates)
+        {
+            tracing::error!("代理自动轮换结果持久化失败: {}", e);
+            return ProxyRotationResponse {
+                unresolved: result.unresolved + updates.len(),
+                ..ProxyRotationResponse::default()
+            };
+        }
+        result
+    }
+
+    /// 按当前代理池状态立即执行一次凭据代理轮换
+    pub fn rotate_credential_proxies(&self) -> ProxyRotationResponse {
+        self.rotate_unavailable_credential_proxies()
+    }
+
+    pub fn get_proxy_failover_config(&self) -> ProxyFailoverConfigResponse {
+        let (auto_rotate_enabled, direct_fallback_enabled) =
+            self.token_manager.get_proxy_failover_config();
+        ProxyFailoverConfigResponse {
+            auto_rotate_enabled,
+            direct_fallback_enabled,
+        }
+    }
+
+    pub fn set_proxy_failover_config(
+        &self,
+        req: SetProxyFailoverConfigRequest,
+    ) -> Result<ProxyFailoverConfigResponse, AdminServiceError> {
+        if req.auto_rotate_enabled.is_none() && req.direct_fallback_enabled.is_none() {
+            return Err(AdminServiceError::InvalidCredential(
+                "至少提供 autoRotateEnabled / directFallbackEnabled 一个字段".to_string(),
+            ));
+        }
+        self.token_manager
+            .set_proxy_failover_config(req.auto_rotate_enabled, req.direct_fallback_enabled)
+            .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+        Ok(self.get_proxy_failover_config())
     }
 
     /// 将可用代理（已启用且非 Unhealthy）按轮询方式批量分配给凭据

@@ -42,6 +42,7 @@ pub fn create_router_with_provider(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -56,6 +57,7 @@ pub fn create_router(
     usage_aggregator: Option<SharedAggregator>,
     cache_meter: Option<SharedCacheMeter>,
     trace_store: Option<SharedTraceStore>,
+    custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
     model_mappings: Option<crate::admin::SharedModelMappingManager>,
 ) -> Router {
     let mut state = AppState::new(extract_thinking, tool_compatibility_mode);
@@ -66,6 +68,7 @@ pub fn create_router(
     state = state.with_cache_meter(cache_meter);
     state = state.with_trace_store(trace_store);
     state = state.with_model_mappings(model_mappings);
+    state = state.with_custom_headers(custom_headers);
 
     // 需要认证的 /v1 路由
     let v1_routes = Router::new()

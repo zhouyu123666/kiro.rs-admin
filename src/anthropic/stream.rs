@@ -1533,6 +1533,10 @@ pub struct StreamContext {
     output_text: String,
     output_thinking: String,
     output_aux_tokens: i32,
+    /// 上游实际返回的思考形式（native / redacted / tag / suppressed），按优先级取最高
+    returned_thinking_mode: Option<&'static str>,
+    /// 上游实际返回的思考字符数
+    returned_thinking_chars: u64,
     /// 工具块索引映射 (tool_id -> block_index)
     pub tool_block_indices: HashMap<String, i32>,
     /// 逐片转发中的工具参数（block_index -> 已发出的原始 JSON），用于按累计内容估算
@@ -1673,6 +1677,8 @@ impl StreamContext {
             output_text: String::new(),
             output_thinking: String::new(),
             output_aux_tokens: 0,
+            returned_thinking_mode: None,
+            returned_thinking_chars: 0,
             tool_block_indices: HashMap::new(),
             tool_input_streamed: HashMap::new(),
             tool_name_map,
@@ -1977,7 +1983,7 @@ impl StreamContext {
                     if !thinking_content.is_empty() {
                         if let Some(thinking_index) = self.thinking_block_index {
                             events.push(
-                                self.create_thinking_delta_event(thinking_index, &thinking_content),
+                                self.emit_tag_thinking(thinking_index, &thinking_content),
                             );
                         }
                     }
@@ -2019,7 +2025,7 @@ impl StreamContext {
                         if !safe_content.is_empty() {
                             if let Some(thinking_index) = self.thinking_block_index {
                                 events.push(
-                                    self.create_thinking_delta_event(thinking_index, &safe_content),
+                                    self.emit_tag_thinking(thinking_index, &safe_content),
                                 );
                             }
                         }
@@ -2399,6 +2405,13 @@ impl StreamContext {
         // thinking 过滤都拦不住，会原样进入 assistantResponseMessage.content
         // 并再次触发上游 REASONING_EXTRACTION 拒答。
         if !self.thinking_enabled {
+            use crate::admin::trace_db::returned_thinking_mode as rtm;
+            if let Some(text) = reasoning.text.as_deref() {
+                self.record_returned_thinking(rtm::SUPPRESSED, text);
+            }
+            if let Some(redacted) = reasoning.redacted_content.as_deref() {
+                self.record_returned_thinking(rtm::SUPPRESSED, redacted);
+            }
             return Vec::new();
         }
 
@@ -2420,6 +2433,10 @@ impl StreamContext {
             && !text.is_empty()
         {
             self.output_thinking.push_str(text);
+            self.record_returned_thinking(
+                crate::admin::trace_db::returned_thinking_mode::NATIVE,
+                text,
+            );
             self.refresh_output_tokens();
             events.extend(self.ensure_thinking_block());
             if let Some(idx) = self.thinking_block_index {
@@ -2431,6 +2448,10 @@ impl StreamContext {
             && !redacted.is_empty()
         {
             self.output_aux_tokens += 8;
+            self.record_returned_thinking(
+                crate::admin::trace_db::returned_thinking_mode::REDACTED,
+                redacted,
+            );
             self.refresh_output_tokens();
             events.extend(self.create_redacted_thinking_events(redacted));
         }
@@ -2459,6 +2480,51 @@ impl StreamContext {
             events.push(stop_event);
         }
         events
+    }
+
+    /// 从 `<thinking>` 标签提取出的思考：记账后生成 thinking_delta
+    fn emit_tag_thinking(&mut self, index: i32, thinking: &str) -> SseEvent {
+        self.record_returned_thinking(
+            crate::admin::trace_db::returned_thinking_mode::TAG,
+            thinking,
+        );
+        self.create_thinking_delta_event(index, thinking)
+    }
+
+    /// 记录上游实际返回的思考形式与字符数（优先级 native > redacted > tag > suppressed）
+    fn record_returned_thinking(&mut self, mode: &'static str, text: &str) {
+        use crate::admin::trace_db::returned_thinking_mode as rtm;
+        let chars = text.chars().count() as u64;
+        if chars == 0 {
+            return;
+        }
+        self.returned_thinking_chars = self.returned_thinking_chars.saturating_add(chars);
+        let priority = |m: &str| match m {
+            rtm::NATIVE => 4,
+            rtm::REDACTED => 3,
+            rtm::TAG => 2,
+            rtm::SUPPRESSED => 1,
+            _ => 0,
+        };
+        if self
+            .returned_thinking_mode
+            .is_none_or(|cur| priority(mode) > priority(cur))
+        {
+            self.returned_thinking_mode = Some(mode);
+        }
+    }
+
+    /// 上游实际返回的思考形式与字符数（trace 落库用）
+    pub fn returned_thinking(&self) -> (&'static str, u64) {
+        match self.returned_thinking_mode {
+            Some(mode) => (mode, self.returned_thinking_chars),
+            None => (crate::admin::trace_db::returned_thinking_mode::NONE, 0),
+        }
+    }
+
+    /// 当前判定的最终 stop_reason（trace 落库用）
+    pub fn final_stop_reason(&self) -> String {
+        self.state_manager.get_stop_reason()
     }
 
     /// 创建 thinking_delta 事件
@@ -2583,7 +2649,7 @@ impl StreamContext {
                 if !thinking_content.is_empty() {
                     if let Some(thinking_index) = self.thinking_block_index {
                         events.push(
-                            self.create_thinking_delta_event(thinking_index, &thinking_content),
+                            self.emit_tag_thinking(thinking_index, &thinking_content),
                         );
                     }
                 }
@@ -2726,7 +2792,7 @@ impl StreamContext {
                     if !thinking_content.is_empty() {
                         if let Some(thinking_index) = self.thinking_block_index {
                             events.push(
-                                self.create_thinking_delta_event(thinking_index, &thinking_content),
+                                self.emit_tag_thinking(thinking_index, &thinking_content),
                             );
                         }
                     }
@@ -2756,7 +2822,7 @@ impl StreamContext {
                     let thinking_buffer = self.repeat_guard_filter(&thinking_buffer);
                     if let Some(thinking_index) = self.thinking_block_index {
                         events.push(
-                            self.create_thinking_delta_event(thinking_index, &thinking_buffer),
+                            self.emit_tag_thinking(thinking_index, &thinking_buffer),
                         );
                     }
                     // 关闭 thinking 块：先发送空的 thinking_delta，再发送 content_block_stop

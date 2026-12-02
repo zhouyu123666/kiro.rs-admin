@@ -23,7 +23,8 @@ use super::{
         BatchAddProxyRequest, BatchImportEvent, BatchImportRequest, BatchImportSummary,
         ClientKeyItem, ClientKeysResponse, CompleteSocialLoginRequest, CreateClientKeyRequest,
         CreateClientKeyResponse, CredentialResponseTestRequest, GlobalProxyResponse,
-        ProxyCheckUrlRequest, SetAccountThrottleConfigRequest, SetDisabledRequest, SetSessionAffinityConfigRequest,
+        ProxyCheckUrlRequest, SetAccountThrottleConfigRequest, SetDisabledRequest, SetSessionAffinityConfigRequest, SetCacheMeteringConfigRequest, SetCustomHeadersRequest,
+        SetModelApiRetryConfigRequest, SetSelfHealConfigRequest, SetUpstreamTimeoutsConfigRequest,
         SetGlobalProxyRequest, SetLoadBalancingModeRequest, SetLogGovernanceConfigRequest,
         SetPriorityRequest, SetProxyBalancingModeRequest, SetQuotaResetRecoveryConfigRequest,
         SetRetryPolicyRequest,
@@ -182,6 +183,43 @@ pub async fn test_credential_response(
 
 /// POST /api/admin/credentials/disable-quota-exceeded
 /// 一键禁用所有"已超额"凭据（remaining ≤ 0 或 usage_percentage ≥ 100）
+/// POST /api/admin/proxy-pool/rotate
+/// 按当前代理池状态立即轮换凭据代理（不重新探测）
+pub async fn rotate_credential_proxies(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(state.service.rotate_credential_proxies())
+}
+
+/// GET /api/admin/config/proxy-failover
+pub async fn get_proxy_failover_config(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(state.service.get_proxy_failover_config())
+}
+
+/// PUT /api/admin/config/proxy-failover
+pub async fn set_proxy_failover_config(
+    State(state): State<AdminState>,
+    Json(payload): Json<super::types::SetProxyFailoverConfigRequest>,
+) -> impl IntoResponse {
+    match state.service.set_proxy_failover_config(payload) {
+        Ok(r) => Json(r).into_response(),
+        Err(e) => e.into_http_response(),
+    }
+}
+
+/// POST /api/admin/credentials/audit-suspended
+/// 扫描历史请求日志，把命中封号特征的凭据标记为 Suspended
+pub async fn audit_suspended_credentials(
+    State(state): State<AdminState>,
+    payload: Option<Json<super::types::AuditSuspendedRequest>>,
+) -> impl IntoResponse {
+    match state
+        .service
+        .audit_suspended_credentials(payload.map(|Json(p)| p))
+    {
+        Ok(result) => Json(result).into_response(),
+        Err(e) => e.into_http_response(),
+    }
+}
+
 pub async fn disable_quota_exceeded(State(state): State<AdminState>) -> impl IntoResponse {
     let result = state.service.disable_quota_exceeded();
     Json(result).into_response()
@@ -631,6 +669,99 @@ pub async fn set_session_affinity_config(
     }
 }
 
+/// GET /api/admin/config/self-heal
+/// 获取自愈与封禁识别配置
+pub async fn get_self_heal_config(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(state.service.get_self_heal_config())
+}
+
+/// PUT /api/admin/config/self-heal
+/// 更新自愈与封禁识别配置
+pub async fn set_self_heal_config(
+    State(state): State<AdminState>,
+    Json(payload): Json<SetSelfHealConfigRequest>,
+) -> impl IntoResponse {
+    match state.service.set_self_heal_config(payload) {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
+/// GET /api/admin/config/model-api-retry
+/// 获取容量类 429 网关内重试配置
+pub async fn get_model_api_retry_config(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(state.service.get_model_api_retry_config())
+}
+
+/// PUT /api/admin/config/model-api-retry
+/// 更新容量类 429 网关内重试配置
+pub async fn set_model_api_retry_config(
+    State(state): State<AdminState>,
+    Json(payload): Json<SetModelApiRetryConfigRequest>,
+) -> impl IntoResponse {
+    match state.service.set_model_api_retry_config(payload) {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
+/// GET /api/admin/config/upstream-timeouts
+/// 获取上游超时配置
+pub async fn get_upstream_timeouts_config(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(state.service.get_upstream_timeouts_config())
+}
+
+/// PUT /api/admin/config/upstream-timeouts
+/// 更新上游超时配置
+pub async fn set_upstream_timeouts_config(
+    State(state): State<AdminState>,
+    Json(payload): Json<SetUpstreamTimeoutsConfigRequest>,
+) -> impl IntoResponse {
+    match state.service.set_upstream_timeouts_config(payload) {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
+/// GET /api/admin/config/custom-headers
+/// 获取自定义响应头规则
+pub async fn get_custom_headers(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(state.service.get_custom_headers())
+}
+
+/// PUT /api/admin/config/custom-headers
+/// 整体替换自定义响应头规则
+pub async fn set_custom_headers(
+    State(state): State<AdminState>,
+    Json(payload): Json<SetCustomHeadersRequest>,
+) -> impl IntoResponse {
+    match state.service.set_custom_headers(payload) {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
+/// GET /api/admin/config/cache-metering
+/// 获取缓存计量配置与 miss 归因统计
+pub async fn get_cache_metering_config(State(state): State<AdminState>) -> impl IntoResponse {
+    match state.service.get_cache_metering_config() {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
+/// PUT /api/admin/config/cache-metering
+/// 热切换缓存计量开关
+pub async fn set_cache_metering_config(
+    State(state): State<AdminState>,
+    Json(payload): Json<SetCacheMeteringConfigRequest>,
+) -> impl IntoResponse {
+    match state.service.set_cache_metering_config(payload) {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
 /// GET /api/admin/config/quota-reset-recovery
 /// 获取月度额度重置后自动恢复配置
 pub async fn get_quota_reset_recovery_config(
@@ -969,10 +1100,15 @@ fn key_to_item(k: &super::client_keys::ClientKey) -> ClientKeyItem {
         created_at: k.created_at.clone(),
         last_used_at: k.last_used_at.clone(),
         total_calls: k.total_calls,
+        total_successful_calls: k.total_successful_calls,
+        billing_mode: k.billing_mode,
+        max_calls: k.max_calls,
         total_input_tokens: k.total_input_tokens,
         total_output_tokens: k.total_output_tokens,
         total_cache_creation_tokens: k.total_cache_creation_tokens,
         total_cache_read_tokens: k.total_cache_read_tokens,
+        total_credits: k.total_credits,
+        max_credits: k.max_credits,
         group: k.group.clone(),
         is_system: k.is_system,
     }
@@ -1004,6 +1140,18 @@ pub async fn create_client_key(
         )
             .into_response();
     }
+    if payload
+        .max_credits
+        .is_some_and(|v| !v.is_finite() || v < 0.0)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(super::types::AdminErrorResponse::invalid_request(
+                "maxCredits 必须是非负数",
+            )),
+        )
+            .into_response();
+    }
     let entry = state.client_keys.create(
         name.to_string(),
         payload
@@ -1015,6 +1163,16 @@ pub async fn create_client_key(
             .map(|g| g.trim().to_string())
             .filter(|g| !g.is_empty()),
     );
+    state.client_keys.update_meta(
+        entry.id,
+        None,
+        None,
+        None,
+        Some((payload.billing_mode, payload.max_calls)),
+    );
+    if payload.max_credits.is_some() {
+        state.client_keys.set_max_credits(entry.id, payload.max_credits);
+    }
     Json(CreateClientKeyResponse {
         id: entry.id,
         key: entry.key,
@@ -1060,6 +1218,15 @@ pub async fn update_client_key(
     Json(payload): Json<UpdateClientKeyRequest>,
 ) -> impl IntoResponse {
     use axum::http::StatusCode;
+    if payload.max_calls.is_some() && payload.billing_mode.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(super::types::AdminErrorResponse::invalid_request(
+                "设置 maxCalls 时必须同时提供 billingMode",
+            )),
+        )
+            .into_response();
+    }
     let description = payload
         .description
         .map(|d| if d.is_empty() { None } else { Some(d) });
@@ -1073,9 +1240,53 @@ pub async fn update_client_key(
     });
     if state
         .client_keys
-        .update_meta(id, payload.name, description, group)
+        .update_meta(
+            id,
+            payload.name,
+            description,
+            group,
+            payload.billing_mode.map(|mode| (mode, payload.max_calls)),
+        )
     {
         Json(SuccessResponse::new(format!("Key #{} 已更新", id))).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(super::types::AdminErrorResponse::not_found(format!(
+                "Key #{} 不存在",
+                id
+            ))),
+        )
+            .into_response()
+    }
+}
+
+/// POST /api/admin/client-keys/:id/max-credits
+/// 设置或清除积分上限。body: { "maxCredits": <number|null> }
+pub async fn set_client_key_max_credits(
+    State(state): State<AdminState>,
+    Path(id): Path<u64>,
+    Json(payload): Json<super::types::SetClientKeyMaxCreditsRequest>,
+) -> impl IntoResponse {
+    use axum::http::StatusCode;
+    if payload
+        .max_credits
+        .is_some_and(|v| !v.is_finite() || v < 0.0)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(super::types::AdminErrorResponse::invalid_request(
+                "maxCredits 必须是非负数",
+            )),
+        )
+            .into_response();
+    }
+    if state.client_keys.set_max_credits(id, payload.max_credits) {
+        let msg = match payload.max_credits {
+            Some(v) => format!("Key #{} 积分上限已设为 {:.2}", id, v),
+            None => format!("Key #{} 已取消积分上限", id),
+        };
+        Json(SuccessResponse::new(msg)).into_response()
     } else {
         (
             StatusCode::NOT_FOUND,
@@ -1367,7 +1578,72 @@ pub async fn stats_by_credential(
                 "calls": d.calls,
                 "inputTokens": d.input_tokens,
                 "outputTokens": d.output_tokens,
+                "cacheCreationTokens": d.cache_creation_tokens,
+                "cacheReadTokens": d.cache_read_tokens,
+                "cacheHitRate": cache_hit_rate(d.input_tokens, d.cache_creation_tokens, d.cache_read_tokens),
+                "credits": d.credits,
                 "errors": d.errors,
+            })
+        })
+        .collect();
+    Json(enriched).into_response()
+}
+
+/// 缓存命中率 = cacheRead / (input + cacheCreation + cacheRead)，即缓存读取占全部输入的比例；
+/// 无输入时为 0。与前端时序图口径一致。
+fn cache_hit_rate(input_tokens: u64, cache_creation_tokens: u64, cache_read_tokens: u64) -> f64 {
+    let denom = input_tokens
+        .saturating_add(cache_creation_tokens)
+        .saturating_add(cache_read_tokens);
+    if denom == 0 {
+        0.0
+    } else {
+        cache_read_tokens as f64 / denom as f64
+    }
+}
+
+/// GET /api/admin/stats/credential-activity
+/// 每个凭据今日和最近 60 秒已完成的请求数（键为凭据 id）
+pub async fn stats_credential_activity(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(state.usage_aggregator.query_credential_activity())
+}
+
+/// GET /api/admin/stats/by-key?range=24h|7d|30d&granularity=hour|day&group=...
+pub async fn stats_by_key(
+    State(state): State<AdminState>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    let window = match parse_stats_window(&params) {
+        Ok(w) => w,
+        Err(message) => return stats_bad_request(message),
+    };
+    let group = parse_group_filter(&params);
+    let cred_ids = group_to_cred_ids(&state, group.as_deref());
+    let data = state.usage_aggregator.query_by_key(window, cred_ids.as_ref());
+    let names: HashMap<u64, String> = state
+        .client_keys
+        .list()
+        .into_iter()
+        .map(|k| (k.id, k.name))
+        .collect();
+    let enriched: Vec<serde_json::Value> = data
+        .into_iter()
+        .map(|d| {
+            let name = names
+                .get(&d.key_id)
+                .cloned()
+                .unwrap_or_else(|| format!("#{}", d.key_id));
+            serde_json::json!({
+                "keyId": d.key_id,
+                "name": name,
+                "calls": d.calls,
+                "inputTokens": d.input_tokens,
+                "outputTokens": d.output_tokens,
+                "cacheCreationTokens": d.cache_creation_tokens,
+                "cacheReadTokens": d.cache_read_tokens,
+                "cacheHitRate": cache_hit_rate(d.input_tokens, d.cache_creation_tokens, d.cache_read_tokens),
+                "errors": d.errors,
+                "credits": d.credits,
             })
         })
         .collect();
@@ -1414,6 +1690,20 @@ pub async fn list_traces(
             .map(|s| s == "true" || s == "1")
             .unwrap_or(false),
         credential_ids,
+        session_id: params
+            .get("sessionId")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        client_ip: params
+            .get("clientIp")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        only_thinking_anomaly: params
+            .get("onlyThinkingAnomaly")
+            .is_some_and(|s| s == "true" || s == "1"),
+        only_refusal: params
+            .get("onlyRefusal")
+            .is_some_and(|s| s == "true" || s == "1"),
         limit: params
             .get("limit")
             .and_then(|s| s.parse::<usize>().ok())
@@ -1495,6 +1785,17 @@ pub async fn list_traces(
                 "credits": r.credits,
                 "firstTokenMs": r.first_token_ms,
                 "stages": r.stages,
+                "sessionId": r.session_id,
+                "stickyOutcome": r.sticky_outcome,
+                "previousCredentialId": r.previous_credential_id,
+                "usageSource": r.usage_source,
+                "clientIp": r.client_ip,
+                "clientEffort": r.client_effort,
+                "upstreamEffort": r.upstream_effort,
+                "returnedThinkingMode": r.returned_thinking_mode,
+                "returnedThinkingChars": r.returned_thinking_chars,
+                "thinkingMatch": r.thinking_match,
+                "stopReason": r.stop_reason,
                 "attempts": attempts,
             })
         })
@@ -1537,6 +1838,8 @@ fn group_to_item(g: &super::groups::Group, state: &AdminState) -> super::types::
         name: g.name.clone(),
         description: g.description.clone(),
         created_at: g.created_at.clone(),
+        load_balancing_mode: g.load_balancing_mode.clone(),
+        invert_priority: g.invert_priority,
         credential_count: state
             .service
             .token_manager()
@@ -1717,6 +2020,36 @@ pub async fn update_group(
         }
     }
 
+    // 3. 改调度覆盖（负载均衡模式与优先级反转）
+    let reset_lbm = payload.reset_load_balancing_mode.unwrap_or(false);
+    let reset_inv = payload.reset_invert_priority.unwrap_or(false);
+    let dispatch_changed = payload.load_balancing_mode.is_some()
+        || reset_lbm
+        || payload.invert_priority.is_some()
+        || reset_inv;
+    if dispatch_changed
+        && let Err(e) = state.groups.update_dispatch_mode(
+            &current_name,
+            payload.load_balancing_mode,
+            reset_lbm,
+            payload.invert_priority,
+            reset_inv,
+        )
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(super::types::AdminErrorResponse::invalid_request(
+                e.to_string(),
+            )),
+        )
+            .into_response();
+    }
+    // 改名或调度覆盖变化都需要同步到调度器
+    state
+        .service
+        .token_manager()
+        .set_group_dispatch_overrides(state.groups.dispatch_overrides());
+
     let group = match state.groups.get(&current_name) {
         Some(g) => g,
         None => {
@@ -1783,9 +2116,27 @@ pub async fn delete_group(
     }
 
     state.groups.delete(&name);
+    state
+        .service
+        .token_manager()
+        .set_group_dispatch_overrides(state.groups.dispatch_overrides());
     Json(super::types::SuccessResponse::new(format!(
         "分组 {} 已删除",
         name
     )))
     .into_response()
+}
+
+#[cfg(test)]
+mod cache_hit_rate_tests {
+    use super::cache_hit_rate;
+
+    #[test]
+    fn denominator_includes_cache_creation() {
+        assert_eq!(cache_hit_rate(0, 0, 0), 0.0);
+        // 100 未缓存 + 300 缓存写入 + 600 缓存读取 → 60%
+        assert!((cache_hit_rate(100, 300, 600) - 0.6).abs() < 1e-9);
+        // 只有缓存写入时命中率为 0，而不是被忽略
+        assert_eq!(cache_hit_rate(0, 500, 0), 0.0);
+    }
 }

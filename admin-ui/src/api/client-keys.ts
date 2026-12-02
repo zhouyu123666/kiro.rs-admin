@@ -53,6 +53,17 @@ export async function setClientKeyDisabled(
   return data
 }
 
+/** 设置积分上限；null 表示取消限制 */
+export async function setClientKeyMaxCredits(
+  id: number,
+  maxCredits: number | null,
+): Promise<SuccessResponse> {
+  const { data } = await api.post<SuccessResponse>(`/client-keys/${id}/max-credits`, {
+    maxCredits,
+  })
+  return data
+}
+
 export async function resetClientKeyStats(id: number): Promise<SuccessResponse> {
   const { data } = await api.post<SuccessResponse>(`/client-keys/${id}/reset-stats`)
   return data

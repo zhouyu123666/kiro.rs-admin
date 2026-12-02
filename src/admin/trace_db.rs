@@ -143,8 +143,84 @@ pub struct TraceRecord {
     /// 各处理阶段耗时（按发生顺序）；空表示未打点（老库/未启用）
     #[serde(default)]
     pub stages: Vec<TraceStage>,
+    /// 发给上游的 conversationId（会话粘性的键）
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// 会话粘性路由结果（hit / miss_first / miss_unavailable / off）。None = 老记录 / 未走选号。
+    #[serde(default)]
+    pub sticky_outcome: Option<String>,
+    /// 本次选号前该会话绑定的凭据 id；与 final_credential_id 不同即为换号
+    #[serde(default)]
+    pub previous_credential_id: Option<u64>,
+    /// token / cache 三项的来源，见 [`usage_source`]
+    #[serde(default)]
+    pub usage_source: Option<String>,
+    /// 客户端 IP（转发头优先，回落到 TCP 对端）
+    #[serde(default)]
+    pub client_ip: Option<String>,
+    /// 客户端请求的思考配置（规范化前），如 `adaptive:high` / `enabled:20000` / `none`
+    #[serde(default)]
+    pub client_effort: Option<String>,
+    /// 实际发给上游的思考控制，如 `output_config:high` / `prompt:adaptive:high` / `none`
+    #[serde(default)]
+    pub upstream_effort: Option<String>,
+    /// 上游实际返回的思考形式，见 [`returned_thinking_mode`]
+    #[serde(default)]
+    pub returned_thinking_mode: Option<String>,
+    /// 上游实际返回的思考字符数
+    #[serde(default)]
+    pub returned_thinking_chars: Option<u64>,
+    /// 思考三段核对结果，见 [`thinking_match`]
+    #[serde(default)]
+    pub thinking_match: Option<String>,
+    /// 最终终止原因（end_turn / tool_use / max_tokens / refusal 等）
+    #[serde(default)]
+    pub stop_reason: Option<String>,
     /// 每跳明细
     pub attempts: Vec<TraceAttempt>,
+}
+
+/// 思考三段核对结果（record.thinking_match 取值）
+pub mod thinking_match {
+    /// 请求、下发、返回三段一致
+    pub const MATCH: &str = "match";
+    /// 因模型能力或协议约束做了降级或改写（如 xhigh→high、enabled→prompt），仍收到思考
+    pub const DOWNGRADED: &str = "downgraded";
+    /// 明显异常：请求了思考但未下发或未返回，或禁用思考却返回了思考
+    pub const MISMATCH: &str = "mismatch";
+}
+
+/// 上游实际返回的思考形式（record.returned_thinking_mode 取值）
+pub mod returned_thinking_mode {
+    /// 上游原生 reasoningContentEvent.text，已返回给客户端
+    pub const NATIVE: &str = "native";
+    /// 上游原生 redacted_content，已返回给客户端
+    pub const REDACTED: &str = "redacted";
+    /// 从 `<thinking>` 文本标签提取
+    pub const TAG: &str = "tag";
+    /// 上游返回了原生 reasoning，但客户端未启用 thinking，网关没有透传
+    pub const SUPPRESSED: &str = "suppressed";
+    /// 未观察到思考内容
+    pub const NONE: &str = "none";
+}
+
+/// usage 三项的来源（record.usage_source 取值）
+pub mod usage_source {
+    /// 本地 CacheMeter 按 cache_control 断点估算
+    pub const SIMULATED: &str = "simulated";
+    /// 无断点或计量关闭：全部计入 input，缓存两项为 0
+    pub const NONE: &str = "none";
+}
+
+/// provider 首次选定凭据后回报的路由决策
+#[derive(Debug, Clone)]
+pub struct TraceRoute {
+    /// 发给上游的 conversationId
+    pub session_id: Option<String>,
+    /// hit / miss_first / miss_unavailable / off
+    pub sticky_outcome: &'static str,
+    /// 本次选号前该会话绑定的凭据
+    pub previous_credential_id: Option<u64>,
 }
 
 /// 失败分类（attempt.outcome / record.error_type 取值）
@@ -158,6 +234,8 @@ pub mod outcome {
     pub const TRANSIENT: &str = "transient";
     pub const NETWORK_ERROR: &str = "network_error";
     pub const BAD_REQUEST: &str = "bad_request";
+    /// 网关本地单账号 RPM 打满，请求没有发到上游
+    pub const LOCAL_RATE_LIMITED: &str = "local_rate_limited";
     /// 上游 HTTP/事件流正常结束，但没有产生任何可交付的 assistant 内容。
     pub const EMPTY_RESPONSE: &str = "upstream_empty_response";
     pub const UNKNOWN: &str = "unknown";
@@ -187,6 +265,8 @@ pub trait TraceSink: Send + Sync {
     fn on_attempt(&self, attempt: TraceAttempt);
     /// 上报一个处理阶段的耗时（按发生顺序累积）。默认空实现，便于旧 sink 无痛兼容。
     fn on_stage(&self, _stage: TraceStage) {}
+    /// 上报首次选号的路由决策。默认空实现。
+    fn on_route(&self, _route: TraceRoute) {}
 }
 
 /// 查询过滤条件
@@ -210,6 +290,14 @@ pub struct TraceQuery {
     /// 按账号分组筛选：只返回最终凭据属于这些 id 的 trace。
     /// 由 handler 层在查询前根据 group 参数转换为凭据 id 白名单填入。
     pub credential_ids: Option<Vec<u64>>,
+    /// 会话 id 精确匹配
+    pub session_id: Option<String>,
+    /// 客户端 IP 精确匹配
+    pub client_ip: Option<String>,
+    /// 仅返回思考异常或降级：thinking_match IN ('mismatch','downgraded')
+    pub only_thinking_anomaly: bool,
+    /// 仅返回上游拒答：stop_reason = 'refusal'
+    pub only_refusal: bool,
     /// 返回条数上限
     pub limit: usize,
     /// 偏移量（分页用）
@@ -279,7 +367,7 @@ impl TraceStore {
         // (列名, 定义) —— 与 SCHEMA 中新增列保持一致
         // 注意 key_source 不带 NOT NULL：老库已有行需先以 NULL 添加再回填（SQLite ALTER ADD COLUMN
         // NOT NULL 不带常量 DEFAULT 时无法对已有行赋值）。新插入永远写入合法值。
-        let columns: [(&str, &str); 8] = [
+        let columns: [(&str, &str); 19] = [
             ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
             ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
             ("cache_creation_tokens", "INTEGER NOT NULL DEFAULT 0"),
@@ -288,6 +376,17 @@ impl TraceStore {
             ("first_token_ms", "INTEGER"),
             ("key_source", "TEXT"),
             ("stages", "TEXT"),
+            ("session_id", "TEXT"),
+            ("sticky_outcome", "TEXT"),
+            ("previous_credential_id", "INTEGER"),
+            ("usage_source", "TEXT"),
+            ("client_ip", "TEXT"),
+            ("client_effort", "TEXT"),
+            ("upstream_effort", "TEXT"),
+            ("returned_thinking_mode", "TEXT"),
+            ("returned_thinking_chars", "INTEGER"),
+            ("thinking_match", "TEXT"),
+            ("stop_reason", "TEXT"),
         ];
         let key_source_added = !existing.contains("key_source");
         for (name, def) in columns {
@@ -302,6 +401,13 @@ impl TraceStore {
                  THEN 'masterApiKey' ELSE 'clientKey' END WHERE key_source IS NULL;",
             )?;
         }
+        // 这几列的索引放在补列之后建，老库才不会因缺列报错
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_traces_session ON traces(session_id);
+             CREATE INDEX IF NOT EXISTS idx_traces_client_ip ON traces(client_ip);
+             CREATE INDEX IF NOT EXISTS idx_traces_thinking_match ON traces(thinking_match);
+             CREATE INDEX IF NOT EXISTS idx_traces_stop_reason ON traces(stop_reason);",
+        )?;
         Ok(())
     }
 
@@ -349,8 +455,12 @@ impl TraceStore {
                  is_stream, final_status, final_credential_id, error_type, error_message, \
                  total_attempts, duration_ms, interrupted_after_bytes, \
                  input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, \
-                 credits, first_token_ms, stages) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+                 credits, first_token_ms, stages, \
+                 session_id, sticky_outcome, previous_credential_id, usage_source, client_ip, \
+                 client_effort, upstream_effort, returned_thinking_mode, returned_thinking_chars, \
+                 thinking_match, stop_reason) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,\
+                 ?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32)",
                 rusqlite::params![
                     rec.trace_id,
                     rec.ts,
@@ -378,6 +488,17 @@ impl TraceStore {
                     } else {
                         serde_json::to_string(&rec.stages).ok()
                     },
+                    rec.session_id,
+                    rec.sticky_outcome,
+                    rec.previous_credential_id.map(|v| v as i64),
+                    rec.usage_source,
+                    rec.client_ip,
+                    rec.client_effort,
+                    rec.upstream_effort,
+                    rec.returned_thinking_mode,
+                    rec.returned_thinking_chars.map(|v| v as i64),
+                    rec.thinking_match,
+                    rec.stop_reason,
                 ],
             )?;
             // 用「发射顺序下标」作为 attempt 主键分量，而非 provider 的重试轮次计数：
@@ -484,6 +605,20 @@ impl TraceStore {
                 }
             }
         }
+        if let Some(sid) = &q.session_id {
+            clauses.push("session_id = ?".to_string());
+            params.push(Box::new(sid.clone()));
+        }
+        if let Some(ip) = &q.client_ip {
+            clauses.push("client_ip = ?".to_string());
+            params.push(Box::new(ip.clone()));
+        }
+        if q.only_thinking_anomaly {
+            clauses.push("thinking_match IN ('mismatch', 'downgraded')".to_string());
+        }
+        if q.only_refusal {
+            clauses.push("stop_reason = 'refusal'".to_string());
+        }
         if q.only_failed {
             clauses.push("final_status != 'success'".to_string());
         }
@@ -514,7 +649,10 @@ impl TraceStore {
         let sql = format!(
             "SELECT trace_id, ts, key_id, key_source, model, is_stream, final_status, final_credential_id, \
              error_type, error_message, total_attempts, duration_ms, interrupted_after_bytes, \
-             input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, credits, first_token_ms, stages \
+             input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, credits, first_token_ms, stages, \
+             session_id, sticky_outcome, previous_credential_id, usage_source, client_ip, \
+             client_effort, upstream_effort, returned_thinking_mode, returned_thinking_chars, \
+             thinking_match, stop_reason \
              FROM traces {} ORDER BY ts_epoch DESC LIMIT {} OFFSET {}",
             where_sql, limit, q.offset
         );
@@ -546,6 +684,17 @@ impl TraceStore {
                     .get::<_, Option<String>>(19)?
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_default(),
+                session_id: row.get(20)?,
+                sticky_outcome: row.get(21)?,
+                previous_credential_id: row.get::<_, Option<i64>>(22)?.map(|v| v as u64),
+                usage_source: row.get(23)?,
+                client_ip: row.get(24)?,
+                client_effort: row.get(25)?,
+                upstream_effort: row.get(26)?,
+                returned_thinking_mode: row.get(27)?,
+                returned_thinking_chars: row.get::<_, Option<i64>>(28)?.map(|v| v as u64),
+                thinking_match: row.get(29)?,
+                stop_reason: row.get(30)?,
                 attempts: Vec::new(),
             })
         })?;
@@ -574,6 +723,29 @@ impl TraceStore {
     }
 
     /// 删除超过保留期的记录（traces + 关联 attempts）。仅 warn 失败。
+    /// 拉取所有带错误片段或封禁分类的 (凭据 ID, 分类, 错误片段)，供历史封号排查
+    pub fn query_credential_error_logs(
+        &self,
+    ) -> rusqlite::Result<Vec<(u64, String, Option<String>)>> {
+        let conn = self.conn.lock();
+        let sql = "
+            SELECT credential_id, outcome, error_snippet FROM trace_attempts
+            WHERE credential_id != 0 AND (error_snippet IS NOT NULL OR outcome = 'account_suspended')
+            UNION
+            SELECT final_credential_id AS credential_id, COALESCE(error_type, '') AS outcome, error_message AS error_snippet FROM traces
+            WHERE final_credential_id != 0 AND (error_message IS NOT NULL OR error_type = 'account_suspended')
+        ";
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)? as u64,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        rows.collect()
+    }
+
     pub fn cleanup(&self) {
         let cutoff =
             (Utc::now() - chrono::Duration::days(self.retention_days() as i64)).timestamp();
@@ -759,7 +931,18 @@ CREATE TABLE IF NOT EXISTS traces (
     cache_read_tokens INTEGER NOT NULL DEFAULT 0,
     credits           REAL NOT NULL DEFAULT 0,
     first_token_ms    INTEGER,
-    stages            TEXT
+    stages            TEXT,
+    session_id        TEXT,
+    sticky_outcome    TEXT,
+    previous_credential_id INTEGER,
+    usage_source      TEXT,
+    client_ip         TEXT,
+    client_effort     TEXT,
+    upstream_effort   TEXT,
+    returned_thinking_mode TEXT,
+    returned_thinking_chars INTEGER,
+    thinking_match    TEXT,
+    stop_reason       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_traces_ts ON traces(ts_epoch DESC);
 CREATE INDEX IF NOT EXISTS idx_traces_status ON traces(final_status);
@@ -853,6 +1036,25 @@ mod tests {
                     duration_ms: 800,
                 },
             ],
+            session_id: Some(format!("sess-{}", input.trace_id)),
+            sticky_outcome: Some("miss_first".to_string()),
+            previous_credential_id: None,
+            usage_source: Some(usage_source::SIMULATED.to_string()),
+            client_ip: Some("10.0.0.1".to_string()),
+            client_effort: Some("adaptive:high".to_string()),
+            upstream_effort: Some("output_config:high".to_string()),
+            returned_thinking_mode: Some(returned_thinking_mode::NATIVE.to_string()),
+            returned_thinking_chars: Some(120),
+            thinking_match: if input.status == "success" {
+                Some(thinking_match::MATCH.to_string())
+            } else {
+                None
+            },
+            stop_reason: if input.status == "success" {
+                Some("end_turn".to_string())
+            } else {
+                None
+            },
         }
     }
 
@@ -1094,6 +1296,87 @@ mod tests {
         );
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn route_and_thinking_fields_roundtrip_and_filter() {
+        let store = mem_store();
+        store.insert(&sample(TraceSample {
+            trace_id: "a",
+            status: "success",
+            credential_id: 1,
+            model: "m",
+        }));
+        let mut refused = sample(TraceSample {
+            trace_id: "b",
+            status: "success",
+            credential_id: 2,
+            model: "m",
+        });
+        refused.stop_reason = Some("refusal".to_string());
+        refused.thinking_match = Some(thinking_match::MISMATCH.to_string());
+        refused.client_ip = Some("10.0.0.2".to_string());
+        refused.previous_credential_id = Some(1);
+        refused.sticky_outcome = Some("miss_unavailable".to_string());
+        store.insert(&refused);
+
+        let all = store.query(&TraceQuery { limit: 50, ..Default::default() });
+        let a = all.iter().find(|r| r.trace_id == "a").unwrap();
+        assert_eq!(a.session_id.as_deref(), Some("sess-a"));
+        assert_eq!(a.usage_source.as_deref(), Some(usage_source::SIMULATED));
+        assert_eq!(a.returned_thinking_chars, Some(120));
+        let b = all.iter().find(|r| r.trace_id == "b").unwrap();
+        assert_eq!(b.previous_credential_id, Some(1));
+
+        let by_session = store.query(&TraceQuery {
+            session_id: Some("sess-a".to_string()),
+            limit: 50,
+            ..Default::default()
+        });
+        assert_eq!(by_session.len(), 1);
+        let by_ip = store.query(&TraceQuery {
+            client_ip: Some("10.0.0.2".to_string()),
+            limit: 50,
+            ..Default::default()
+        });
+        assert_eq!(by_ip.len(), 1);
+        assert_eq!(by_ip[0].trace_id, "b");
+        let anomalies = store.query(&TraceQuery {
+            only_thinking_anomaly: true,
+            limit: 50,
+            ..Default::default()
+        });
+        assert_eq!(anomalies.len(), 1);
+        let refusals = store.query(&TraceQuery {
+            only_refusal: true,
+            limit: 50,
+            ..Default::default()
+        });
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0].trace_id, "b");
+    }
+
+    #[test]
+    fn migrate_adds_route_columns_to_legacy_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE traces (trace_id TEXT PRIMARY KEY, ts TEXT NOT NULL, ts_epoch INTEGER NOT NULL, \
+             key_id INTEGER NOT NULL, model TEXT NOT NULL, is_stream INTEGER NOT NULL, \
+             final_status TEXT NOT NULL, final_credential_id INTEGER NOT NULL, error_type TEXT, \
+             error_message TEXT, total_attempts INTEGER NOT NULL, duration_ms INTEGER NOT NULL, \
+             interrupted_after_bytes INTEGER);",
+        )
+        .unwrap();
+        TraceStore::migrate(&conn).unwrap();
+        let mut stmt = conn.prepare("PRAGMA table_info(traces)").unwrap();
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(|c| c.unwrap())
+            .collect();
+        for name in ["session_id", "client_ip", "thinking_match", "stop_reason", "usage_source"] {
+            assert!(cols.iter().any(|c| c == name), "缺列 {name}");
+        }
     }
 
     #[test]

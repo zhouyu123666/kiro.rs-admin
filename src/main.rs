@@ -44,6 +44,24 @@ async fn main() {
         .credentials
         .unwrap_or_else(|| KiroCredentials::default_credentials_path().to_string());
 
+    // 离线凭据去重：只预览或执行清理，不启动服务
+    if args.deduplicate_credentials {
+        match kiro::credential_dedup::run(
+            std::path::Path::new(&credentials_path),
+            args.apply_credential_dedup,
+        ) {
+            Ok(report) => println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            ),
+            Err(error) => {
+                eprintln!("凭据去重失败：{error:#}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     // 文件不存在时自动初始化（Docker 首次部署友好）
     ensure_config_files(&config_path, &credentials_path);
 
@@ -52,6 +70,12 @@ async fn main() {
         tracing::error!("加载配置失败: {}", e);
         std::process::exit(1);
     });
+    let balance_refresh_interval = config
+        .resolve_balance_refresh_interval(std::env::var("KIRO_RS_BALANCE_REFRESH_INTERVAL_SECS"))
+        .unwrap_or_else(|error| {
+            tracing::error!("余额后台刷新配置无效: {}", error);
+            std::process::exit(1);
+        });
 
     // 加载凭证（支持单对象或数组格式）
     let credentials_config = CredentialsConfig::load(&credentials_path).unwrap_or_else(|e| {
@@ -68,6 +92,14 @@ async fn main() {
     // 检查 KIRO_API_KEY 环境变量，自动创建 API Key 凭据
     if let Ok(kiro_api_key) = std::env::var("KIRO_API_KEY") {
         merge_environment_api_key(&mut credentials_list, kiro_api_key);
+    }
+
+    let duplicate_groups = kiro::credential_dedup::duplicate_groups(&credentials_list);
+    if !duplicate_groups.is_empty() {
+        tracing::warn!(
+            groups = duplicate_groups.len(),
+            "发现历史重复凭据；停止服务后使用 --deduplicate-credentials 预览，确认后加 --apply-credential-dedup 清理"
+        );
     }
 
     tracing::info!("已加载 {} 个凭据配置", credentials_list.len());
@@ -256,6 +288,8 @@ async fn main() {
         if added > 0 {
             tracing::info!("分组注册表：自动迁移 {} 个已用分组", added);
         }
+        // 分组级调度覆盖同步到调度器
+        token_manager.set_group_dispatch_overrides(group_manager.dispatch_overrides());
     }
 
     // 请求链路追踪存储（SQLite，traces.db）。失败不致命：trace 不可用但服务正常。
@@ -299,10 +333,25 @@ async fn main() {
     }
 
     // CacheMeter：模拟 Anthropic 缓存、计量 cache_read/creation token 的进程内组件。
-    // 持久化到 cache_dir/cache_metering.json，启动时自动加载未过期条目。
-    let cache_meter = std::sync::Arc::new(anthropic::cache_metering::CacheMeter::new(Some(
-        cache_dir.join("cache_metering.json"),
-    )));
+    // cacheMeteringPersistEnabled=true 时持久化到 cache_dir/cache_metering.json，
+    // 启动时自动加载未过期条目；容量与 miss 归因开关修改后需重启。
+    let cache_meter = std::sync::Arc::new(
+        anthropic::cache_metering::CacheMeter::new(
+            config
+                .cache_metering_persist_enabled
+                .then(|| cache_dir.join("cache_metering.json")),
+        )
+        .with_enabled(config.cache_metering_enabled)
+        .with_capacity(config.cache_metering_capacity)
+        .with_miss_diagnostics(config.cache_metering_miss_diagnostics),
+    );
+    tracing::info!(
+        "缓存计量: {}, 容量 {}, 落盘 {}, miss 归因 {}",
+        if cache_meter.is_enabled() { "开启" } else { "关闭" },
+        cache_meter.capacity(),
+        if cache_meter.persist_enabled() { "开启" } else { "关闭" },
+        if cache_meter.miss_diagnostics() { "开启" } else { "关闭" },
+    );
     cache_meter.clone().spawn_background();
 
     // 模型映射：请求时把源模型名（如 gpt-5.5）转发到目标模型名（如 claude-opus-4.8）。
@@ -319,6 +368,10 @@ async fn main() {
         }),
     );
 
+    // 自定义响应头：/v1 与 /cc/v1 响应统一注入，Admin 可热更新。
+    let custom_headers_manager =
+        model::custom_headers::CustomHeadersManager::new(config.custom_headers.clone());
+
     let anthropic_app = anthropic::create_router(
         Some(kiro_provider.clone()),
         config.extract_thinking,
@@ -328,6 +381,7 @@ async fn main() {
         Some(usage_aggregator.clone()),
         Some(cache_meter.clone()),
         trace_store.clone(),
+        Some(custom_headers_manager.clone()),
         Some(model_mapping_manager.clone()),
     );
 
@@ -350,6 +404,8 @@ async fn main() {
                 proxy_pool.clone(),
             )
             .with_kiro_provider(kiro_provider.clone())
+            .with_cache_meter(cache_meter.clone())
+            .with_custom_headers(custom_headers_manager.clone())
             .with_log_governance(
                 Some(admin_trace_store.clone()),
                 Some(usage_recorder.clone()),
@@ -364,10 +420,10 @@ async fn main() {
                 model_mapping_manager.clone(),
             );
 
-            // 启动余额后台刷新调度器（每 5 分钟一次，与缓存 TTL 对齐）
+            // 启动余额后台刷新调度器（默认每 5 分钟一次，balanceRefreshIntervalSecs 可调，0 关闭）
             admin_state
                 .service
-                .start_balance_refresher(std::time::Duration::from_secs(300));
+                .start_balance_refresher(balance_refresh_interval);
 
             // 启动代理池健康检查调度器（每 5 分钟一次）
             admin_state
@@ -413,7 +469,61 @@ async fn main() {
     tracing::info!("  GET  /admin");
 
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+    // 优雅停机：收到 SIGTERM / Ctrl-C 后停止接新连接，最多等待 30 秒让在途请求结束
+    let (stopping, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = async move {
+        // 注入 TCP 对端地址，直连部署时作为客户端 IP 的兜底
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+            .with_graceful_shutdown(async move {
+                shutdown_signal().await;
+                tracing::info!("收到退出信号，停止接单并等待在途请求");
+                let _ = stopping.send(());
+            })
+            .await
+    };
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => {
+            if let Err(error) = result {
+                tracing::error!(%error, "HTTP 服务退出");
+            }
+        }
+        _ = stopped => {
+            match tokio::time::timeout(std::time::Duration::from_secs(30), &mut server).await {
+                Ok(Ok(())) => tracing::info!("在途请求已全部结束"),
+                Ok(Err(error)) => tracing::error!(%error, "HTTP 服务退出"),
+                Err(_) => tracing::warn!("在途请求未在 30 秒内结束，强制退出"),
+            }
+        }
+    }
+    // 退出前落盘统计数据，避免丢失最近一段时间的计数
+    token_manager.flush_stats();
+}
+
+/// 等待退出信号（Unix 下同时监听 SIGTERM 与 Ctrl-C）
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "安装 SIGTERM 处理器失败，仅监听 Ctrl-C");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 /// 文件不存在时初始化配置/凭证文件
@@ -507,6 +617,7 @@ fn merge_environment_api_key(credentials: &mut Vec<KiroCredentials>, api_key: St
             kiro_api_key: Some(api_key),
             auth_method: Some("api_key".to_string()),
             priority: 0,
+            created_at: Some(chrono::Utc::now().to_rfc3339()),
             ..Default::default()
         },
     );

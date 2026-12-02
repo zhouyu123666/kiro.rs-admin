@@ -395,6 +395,23 @@ export function maskProxyUrl(url: string): string {
   return `${scheme}${mask(user)}:${mask(pass)}@${host}`
 }
 
+/** 隐私模式下的通用文本打码：保留首字符，其余以 *** 代替 */
+export function maskText(text: string): string {
+  const chars = Array.from(text.trim())
+  if (chars.length === 0) return ''
+  if (chars.length === 1) return '*'
+  return `${chars[0]}***`
+}
+
+/** 隐私模式下的代理打码：保留协议与端口，隐藏账号和主机 */
+export function maskProxyFully(url: string): string {
+  if (url.toLowerCase() === 'direct') return 'direct'
+  const match = url.match(/^(\w+:\/\/)?(?:[^@]*@)?([^:/]+)(:\d+)?/)
+  if (!match) return '****'
+  const [, scheme = '', , port = ''] = match
+  return `${scheme}****${port}`
+}
+
 export function maskEmailAddress(email: string): string {
   if (!email || !email.includes('@')) return email
   const [local, domain] = email.split('@')

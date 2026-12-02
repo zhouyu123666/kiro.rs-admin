@@ -12,17 +12,26 @@
 //! namespace 只按实际命中的上游凭据 ID 划分；请求成功完成后才写入 cache，
 //! 命中不续 TTL。Sonnet/其他 Claude 最小前缀 1024 token，Opus 为 4096。
 //!
-//! 内存 + JSON 落盘：每分钟一次写到 `cache_dir/cache_metering.json`，启动时读
-//! 回过期记录会被丢掉。**不依赖 Redis 或任何外部 KV**。
+//! 内存表，容量由 `cacheMeteringCapacity` 决定（默认 262144）。开启
+//! `cacheMeteringPersistEnabled` 后每分钟写到 `cache_dir/cache_metering.json`，
+//! 启动时读回，过期记录会被丢掉。**不依赖 Redis 或任何外部 KV**。
+//! `cacheMeteringEnabled` 可在 Admin 热切换：关闭时不查不写，全部计入 input。
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// 默认条目上限（防止内存无限增长）
-const DEFAULT_CAPACITY: usize = 4096;
+/// 默认条目上限（防止内存无限增长）；cacheMeteringCapacity 可覆盖
+pub const DEFAULT_CAPACITY: usize = 262_144;
+/// 容量下限
+pub const MIN_CAPACITY: usize = 1024;
+/// 容量上限
+pub const MAX_CAPACITY: usize = 8_388_608;
+/// miss 归因墓碑表上限
+const TOMBSTONE_CAPACITY: usize = 65_536;
 /// 最长 TTL（1h，与 Anthropic ttl="1h" 对齐）
 const MAX_TTL_SECS: i64 = 3600;
 /// 默认 TTL（5min，ephemeral 默认值）
@@ -44,6 +53,8 @@ pub struct CacheEntry {
 pub struct SegmentResult {
     /// 该段是否命中
     pub hit: bool,
+    /// 未命中原因（命中时为 None）
+    pub miss: Option<MissReason>,
     /// 该段累计 tokens（保留供调试 / 调用方扩展，dead_code 抑制）
     #[allow(dead_code)]
     pub tokens: u32,
@@ -180,6 +191,45 @@ fn proportional_int(total: i32, numerator: i32, denominator: i32) -> i32 {
 pub struct CacheMeter {
     inner: Mutex<Inner>,
     persist_path: Option<PathBuf>,
+    /// 总开关（运行时可热切换）；关闭时不查不写，已有条目保留
+    enabled: AtomicBool,
+    /// 生效容量（已钳制到 [MIN_CAPACITY, MAX_CAPACITY]）
+    capacity: usize,
+    /// 是否记录 miss 归因墓碑
+    miss_diagnostics: bool,
+}
+
+/// 未命中原因
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissReason {
+    /// 从未写入过（或墓碑已被清空）
+    NoEntry,
+    /// 条目已过 TTL
+    Expired,
+    /// 条目被容量水位淘汰
+    Evicted,
+}
+
+/// 条目消失的原因（墓碑）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TombstoneKind {
+    Evicted,
+    Expired,
+}
+
+/// 计量模拟的进程累计计数器（按请求计：每个有断点的请求记一次 hit 或 miss）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsSnapshot {
+    pub hits: u64,
+    pub misses: u64,
+    pub miss_no_entry: u64,
+    pub miss_expired: u64,
+    pub miss_evicted: u64,
+    pub miss_no_breakpoint: u64,
+    pub evicted_total: u64,
+    pub expired_total: u64,
+    pub tombstone_clears: u64,
 }
 
 #[derive(Default)]
@@ -187,6 +237,9 @@ struct Inner {
     entries: HashMap<u64, CacheEntry>,
     /// 自上次落盘后是否有变化
     dirty: bool,
+    stats: StatsSnapshot,
+    /// miss 归因墓碑表，上限 TOMBSTONE_CAPACITY；miss_diagnostics 关闭时恒为空
+    tombstones: HashMap<u64, TombstoneKind>,
 }
 
 impl CacheMeter {
@@ -213,7 +266,64 @@ impl CacheMeter {
         Self {
             inner: Mutex::new(inner),
             persist_path,
+            enabled: AtomicBool::new(true),
+            capacity: DEFAULT_CAPACITY,
+            miss_diagnostics: true,
         }
+    }
+
+    /// builder：初始开关
+    pub fn with_enabled(self, enabled: bool) -> Self {
+        self.set_enabled(enabled);
+        self
+    }
+
+    /// builder：容量（钳到 [MIN_CAPACITY, MAX_CAPACITY]）
+    pub fn with_capacity(mut self, capacity: usize) -> Self {
+        self.capacity = clamp_capacity(capacity);
+        self
+    }
+
+    /// builder：miss 归因开关
+    pub fn with_miss_diagnostics(mut self, enabled: bool) -> Self {
+        self.miss_diagnostics = enabled;
+        self
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// 运行时切换开关。关闭期间不查不写，已有条目保留，重新开启可继续命中。
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn miss_diagnostics(&self) -> bool {
+        self.miss_diagnostics
+    }
+
+    pub fn persist_enabled(&self) -> bool {
+        self.persist_path.is_some()
+    }
+
+    /// 进程累计计数快照
+    pub fn stats(&self) -> StatsSnapshot {
+        self.inner.lock().stats
+    }
+
+    /// 当前表内条目数（含已过期但尚未清理的）
+    pub fn len(&self) -> usize {
+        self.inner.lock().entries.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// 查询一组前缀段哈希，返回每段命中情况；命中段会刷新 last_hit_at。
@@ -226,82 +336,139 @@ impl CacheMeter {
         let mut inner = self.inner.lock();
         let mut out = Vec::with_capacity(segment_hashes.len());
         for (h, t) in segment_hashes.iter().zip(segment_tokens.iter()) {
-            let hit = match inner.entries.get_mut(h) {
+            let miss = match inner.entries.get_mut(h) {
                 Some(entry) if entry.expires_at > now => {
                     entry.last_hit_at = now;
-                    true
+                    None
                 }
-                _ => false,
+                Some(_) => Some(MissReason::Expired),
+                None => Some(match inner.tombstones.get(h) {
+                    Some(TombstoneKind::Evicted) => MissReason::Evicted,
+                    Some(TombstoneKind::Expired) => MissReason::Expired,
+                    None => MissReason::NoEntry,
+                }),
             };
-            out.push(SegmentResult { hit, tokens: *t });
+            out.push(SegmentResult {
+                hit: miss.is_none(),
+                miss,
+                tokens: *t,
+            });
         }
         out
+    }
+
+    /// 记一次请求级命中 / 未命中
+    fn note_lookup(&self, miss: Option<MissReason>) {
+        let mut inner = self.inner.lock();
+        let s = &mut inner.stats;
+        match miss {
+            None => s.hits = s.hits.saturating_add(1),
+            Some(reason) => {
+                s.misses = s.misses.saturating_add(1);
+                let slot = match reason {
+                    MissReason::NoEntry => &mut s.miss_no_entry,
+                    MissReason::Expired => &mut s.miss_expired,
+                    MissReason::Evicted => &mut s.miss_evicted,
+                };
+                *slot = slot.saturating_add(1);
+            }
+        }
+    }
+
+    /// 请求没有任何可缓存断点
+    fn note_miss_no_breakpoint(&self) {
+        let mut inner = self.inner.lock();
+        inner.stats.miss_no_breakpoint = inner.stats.miss_no_breakpoint.saturating_add(1);
+    }
+
+    fn insert_locked(&self, inner: &mut Inner, hash: u64, tokens: u32, ttl_secs: i64, now: i64) {
+        let ttl = ttl_secs.clamp(60, MAX_TTL_SECS);
+        inner.entries.insert(
+            hash,
+            CacheEntry {
+                tokens,
+                expires_at: now + ttl,
+                last_hit_at: now,
+            },
+        );
+        inner.tombstones.remove(&hash);
+        inner.dirty = true;
+    }
+
+    /// 写入后的容量控制：超过 1.2×容量时先清过期，再清到 0.9×容量水位。
+    /// 先过期后容量，避免把过期条目误记成容量淘汰。
+    fn enforce_capacity_locked(&self, inner: &mut Inner, now: i64) {
+        if inner.entries.len() > hard_limit(self.capacity) {
+            self.evict_expired_locked(inner, now);
+            if inner.entries.len() > hard_limit(self.capacity) {
+                self.shrink_to_watermark(inner);
+            }
+        }
+    }
+
+    /// 把表清到 0.9×容量；按 last_hit_at 近似 LRU，O(n) 选择。
+    fn shrink_to_watermark(&self, inner: &mut Inner) {
+        let target = watermark(self.capacity);
+        let len = inner.entries.len();
+        if len <= target {
+            return;
+        }
+        let drop_n = len - target;
+        let mut victims: Vec<(u64, i64)> = inner
+            .entries
+            .iter()
+            .map(|(k, v)| (*k, v.last_hit_at))
+            .collect();
+        victims.select_nth_unstable_by_key(drop_n - 1, |x| x.1);
+        victims.truncate(drop_n);
+        for (k, _) in victims {
+            inner.entries.remove(&k);
+            note_tombstone(inner, self.miss_diagnostics, k, TombstoneKind::Evicted);
+        }
+        inner.stats.evicted_total = inner.stats.evicted_total.saturating_add(drop_n as u64);
+        inner.dirty = true;
+    }
+
+    fn evict_expired_locked(&self, inner: &mut Inner, now: i64) {
+        let dead: Vec<u64> = inner
+            .entries
+            .iter()
+            .filter(|(_, v)| v.expires_at <= now)
+            .map(|(k, _)| *k)
+            .collect();
+        if dead.is_empty() {
+            return;
+        }
+        for k in &dead {
+            inner.entries.remove(k);
+            note_tombstone(inner, self.miss_diagnostics, *k, TombstoneKind::Expired);
+        }
+        inner.stats.expired_total = inner.stats.expired_total.saturating_add(dead.len() as u64);
+        inner.dirty = true;
     }
 
     /// 把一组前缀段写入缓存（用于 miss 后登记 / 续期）。`ttl_secs` clip 到 [60, MAX_TTL_SECS]。
     #[cfg(test)]
     pub fn record(&self, segment_hashes: &[u64], segment_tokens: &[u32], ttl_secs: i64) {
         debug_assert_eq!(segment_hashes.len(), segment_tokens.len());
-        let ttl = ttl_secs.clamp(60, MAX_TTL_SECS);
         let now = now_secs();
-        let expires_at = now + ttl;
         let mut inner = self.inner.lock();
         for (h, t) in segment_hashes.iter().zip(segment_tokens.iter()) {
-            inner.entries.insert(
-                *h,
-                CacheEntry {
-                    tokens: *t,
-                    expires_at,
-                    last_hit_at: now,
-                },
-            );
+            self.insert_locked(&mut inner, *h, *t, ttl_secs, now);
         }
-        inner.dirty = true;
-        // 容量超限：按 last_hit_at 淘汰最旧的若干条
-        if inner.entries.len() > DEFAULT_CAPACITY {
-            let drop_n = inner.entries.len() - DEFAULT_CAPACITY;
-            let mut victims: Vec<(u64, i64)> = inner
-                .entries
-                .iter()
-                .map(|(k, v)| (*k, v.last_hit_at))
-                .collect();
-            victims.sort_by_key(|x| x.1);
-            for (k, _) in victims.into_iter().take(drop_n) {
-                inner.entries.remove(&k);
-            }
-        }
+        self.enforce_capacity_locked(&mut inner, now);
     }
 
     fn record_pending(&self, pending: &[PendingCacheEntry]) {
-        if pending.is_empty() {
+        if pending.is_empty() || !self.is_enabled() {
             return;
         }
         let now = now_secs();
         let mut inner = self.inner.lock();
         for item in pending {
-            let ttl = item.ttl_secs.clamp(60, MAX_TTL_SECS);
-            inner.entries.insert(
-                item.hash,
-                CacheEntry {
-                    tokens: item.tokens,
-                    expires_at: now + ttl,
-                    last_hit_at: now,
-                },
-            );
+            self.insert_locked(&mut inner, item.hash, item.tokens, item.ttl_secs, now);
         }
-        inner.dirty = true;
-        if inner.entries.len() > DEFAULT_CAPACITY {
-            let drop_n = inner.entries.len() - DEFAULT_CAPACITY;
-            let mut victims: Vec<(u64, i64)> = inner
-                .entries
-                .iter()
-                .map(|(k, v)| (*k, v.last_hit_at))
-                .collect();
-            victims.sort_by_key(|x| x.1);
-            for (k, _) in victims.into_iter().take(drop_n) {
-                inner.entries.remove(&k);
-            }
-        }
+        self.enforce_capacity_locked(&mut inner, now);
     }
 
     /// 把当前快照写到 persist_path（仅在 dirty 时实际落盘）
@@ -333,7 +500,7 @@ impl CacheMeter {
         }
     }
 
-    /// 启动后台周期任务：定期 flush + 清理过期条目
+    /// 启动后台周期任务：定期清理（过期 + 超容量）并 flush
     pub fn spawn_background(self: Arc<Self>) {
         let weak = Arc::downgrade(&self);
         tokio::spawn(async move {
@@ -341,28 +508,56 @@ impl CacheMeter {
             loop {
                 tokio::time::sleep(interval).await;
                 let Some(cache) = weak.upgrade() else { return };
-                cache.evict_expired();
+                cache.sweep();
                 cache.flush_to_disk();
             }
         });
     }
 
-    /// 删除已过期条目（lookup 不命中过期时只是返回 miss，不会顺手清理；
-    /// 这里在后台周期里清一次，避免内存膨胀）。
-    pub fn evict_expired(&self) {
+    /// 后台巡检一轮：先清过期，再在超过容量时清到水位。
+    pub fn sweep(&self) {
         let now = now_secs();
         let mut inner = self.inner.lock();
-        let before = inner.entries.len();
-        inner.entries.retain(|_, v| v.expires_at > now);
-        if inner.entries.len() != before {
-            inner.dirty = true;
+        self.evict_expired_locked(&mut inner, now);
+        if inner.entries.len() > self.capacity {
+            self.shrink_to_watermark(&mut inner);
         }
     }
 
+    /// 删除已过期条目（lookup 遇到过期只返回 miss，不顺手清理）。
     #[cfg(test)]
-    fn len(&self) -> usize {
-        self.inner.lock().entries.len()
+    pub fn evict_expired(&self) {
+        let now = now_secs();
+        let mut inner = self.inner.lock();
+        self.evict_expired_locked(&mut inner, now);
     }
+}
+
+/// 记一条墓碑；超过上限时整表清空。
+fn note_tombstone(inner: &mut Inner, enabled: bool, hash: u64, kind: TombstoneKind) {
+    if !enabled {
+        return;
+    }
+    if inner.tombstones.len() >= TOMBSTONE_CAPACITY {
+        inner.tombstones.clear();
+        inner.stats.tombstone_clears = inner.stats.tombstone_clears.saturating_add(1);
+    }
+    inner.tombstones.insert(hash, kind);
+}
+
+/// 把配置容量钳到合法区间
+pub fn clamp_capacity(capacity: usize) -> usize {
+    capacity.clamp(MIN_CAPACITY, MAX_CAPACITY)
+}
+
+/// 强制淘汰触发线：1.2×容量
+fn hard_limit(capacity: usize) -> usize {
+    capacity.saturating_mul(6) / 5
+}
+
+/// 一次淘汰清到的水位：0.9×容量
+fn watermark(capacity: usize) -> usize {
+    capacity / 10 * 9
 }
 
 fn now_secs() -> i64 {
@@ -435,9 +630,14 @@ fn compute_cache_usage_with_min(
     credential_id: u64,
     min_tokens: u32,
 ) -> CacheUsage {
+    // 总开关关闭：不查不写，全量 prompt 计入 input。
+    if !cache.is_enabled() {
+        return CacheUsage::default();
+    }
     let (segments, prompt_total_est) = extract_segments(req, credential_id);
     if segments.is_empty() {
         // 无断点：仍带出 prompt_total_est 以便调用方将来扩展，但 covered=0 → 全入 input。
+        cache.note_miss_no_breakpoint();
         return CacheUsage {
             prompt_total_est: prompt_total_est as i32,
             ..Default::default()
@@ -477,11 +677,22 @@ fn compute_cache_usage_with_min(
     // 命中时 read = 命中段累计、creation = covered − read；全 miss 时 read = 0。
     let covered = *cum_tokens.last().unwrap();
     if covered < min_tokens {
+        cache.note_miss_no_breakpoint();
         return CacheUsage {
             prompt_total_est: prompt_total_est as i32,
             ..Default::default()
         };
     }
+    // 请求级统计：有命中记 hit；全 miss 时按最深段的原因归因。
+    cache.note_lookup(match deepest_hit {
+        Some(_) => None,
+        None => Some(
+            results
+                .last()
+                .and_then(|r| r.miss)
+                .unwrap_or(MissReason::NoEntry),
+        ),
+    });
     let cache_read = match deepest_hit {
         Some(i) => cum_tokens[i],
         None => 0u32,
@@ -888,6 +1099,89 @@ mod tests {
         }
         cache.evict_expired();
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn capacity_is_clamped_and_defaults_to_262144() {
+        assert_eq!(CacheMeter::new(None).capacity(), 262_144);
+        assert_eq!(CacheMeter::new(None).with_capacity(10).capacity(), MIN_CAPACITY);
+        assert_eq!(
+            CacheMeter::new(None).with_capacity(usize::MAX).capacity(),
+            MAX_CAPACITY
+        );
+    }
+
+    #[test]
+    fn eviction_leaves_tombstone_and_attributes_miss() {
+        let cache = CacheMeter::new(None).with_capacity(MIN_CAPACITY);
+        // 写满到超过 1.2×容量，触发清到 0.9×水位
+        let n = hard_limit(MIN_CAPACITY) as u64 + 1;
+        for h in 0..n {
+            cache.record(&[h], &[10], 300);
+            // 保证 last_hit_at 有先后：手动拉开时间
+            cache.inner.lock().entries.get_mut(&h).unwrap().last_hit_at = h as i64;
+        }
+        assert!(cache.len() <= watermark(MIN_CAPACITY));
+        let stats = cache.stats();
+        assert!(stats.evicted_total > 0);
+        // 最早写入的 hash 0 被淘汰，lookup 归因为 Evicted
+        let r = cache.lookup(&[0], &[10]);
+        assert_eq!(r[0].miss, Some(MissReason::Evicted));
+        // 从未写入的 hash 归因为 NoEntry
+        let r = cache.lookup(&[u64::MAX], &[10]);
+        assert_eq!(r[0].miss, Some(MissReason::NoEntry));
+    }
+
+    #[test]
+    fn expired_entry_attributed_as_expired_before_and_after_sweep() {
+        let cache = CacheMeter::new(None);
+        cache.record(&[5], &[10], 60);
+        cache.inner.lock().entries.get_mut(&5).unwrap().expires_at = now_secs() - 1;
+        assert_eq!(cache.lookup(&[5], &[10])[0].miss, Some(MissReason::Expired));
+        cache.sweep();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.lookup(&[5], &[10])[0].miss, Some(MissReason::Expired));
+        assert_eq!(cache.stats().expired_total, 1);
+    }
+
+    #[test]
+    fn miss_diagnostics_off_keeps_no_tombstones() {
+        let cache = CacheMeter::new(None).with_miss_diagnostics(false);
+        cache.record(&[5], &[10], 60);
+        cache.inner.lock().entries.get_mut(&5).unwrap().expires_at = now_secs() - 1;
+        cache.sweep();
+        assert_eq!(cache.lookup(&[5], &[10])[0].miss, Some(MissReason::NoEntry));
+    }
+
+    #[test]
+    fn disabled_meter_neither_reads_nor_writes() {
+        let cache = CacheMeter::new(None);
+        let req = build_request_with_system_breakpoint();
+        cache.set_enabled(false);
+        let u = compute_cache_usage(&cache, &req, 1);
+        assert_eq!(u.cache_covered_est, 0);
+        assert_eq!(u.cache_read, 0);
+        assert_eq!(cache.len(), 0, "关闭时不得写入");
+        assert_eq!(cache.stats(), StatsSnapshot::default(), "关闭时不计数");
+        // 重新开启后正常计量：首轮 miss、次轮 hit
+        cache.set_enabled(true);
+        let a = compute_cache_usage(&cache, &req, 1);
+        assert_eq!(a.cache_read, 0);
+        let b = compute_cache_usage(&cache, &req, 1);
+        assert!(b.cache_read > 0);
+        let stats = cache.stats();
+        assert_eq!(stats.hits, 1);
+        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.miss_no_entry, 1);
+    }
+
+    #[test]
+    fn request_without_breakpoint_counts_miss_no_breakpoint() {
+        let cache = CacheMeter::new(None);
+        let req = req_with_messages(vec![msg_with_cc("user", "hi", false)]);
+        let _ = compute_cache_usage(&cache, &req, 1);
+        assert_eq!(cache.stats().miss_no_breakpoint, 1);
+        assert_eq!(cache.stats().misses, 0);
     }
 
     #[test]

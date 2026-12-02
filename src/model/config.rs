@@ -296,6 +296,23 @@ pub struct Config {
     #[serde(default = "default_load_balancing_mode")]
     pub load_balancing_mode: String,
 
+    /// 余额后台刷新间隔（秒）。缺省时读环境变量 KIRO_RS_BALANCE_REFRESH_INTERVAL_SECS，
+    /// 都未配置时为 300；0 表示关闭后台刷新。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_refresh_interval_secs: Option<u64>,
+
+    /// 代理健康检查后是否自动轮换凭据代理（默认 true）
+    #[serde(default = "default_true_flag")]
+    pub proxy_auto_rotate_enabled: bool,
+
+    /// 自动轮换找不到可用代理时是否把凭据回退为直连（默认 false）
+    #[serde(default)]
+    pub proxy_direct_fallback_enabled: bool,
+
+    /// 反转优先级：开启后 priority 数值越大越优先（默认 false）
+    #[serde(default)]
+    pub invert_priority: bool,
+
     /// 代理均衡模式（"sticky" / "round_robin" / "least_load"）
     #[serde(default = "default_proxy_balancing_mode")]
     pub proxy_balancing_mode: String,
@@ -361,6 +378,26 @@ pub struct Config {
     /// 会话绑定有效期秒数（默认 3600，下限 60）。
     #[serde(default = "default_session_affinity_ttl_secs")]
     pub session_affinity_ttl_secs: u64,
+
+    /// 自定义响应头规则（/v1 与 /cc/v1 响应统一注入，Admin 可热更新）。
+    #[serde(default = "crate::model::custom_headers::default_custom_headers")]
+    pub custom_headers: Vec<crate::model::custom_headers::CustomHeaderRule>,
+
+    /// 缓存计量模拟总开关（默认 true，Admin 可热切换）。关闭时不查不写，全部计入 input。
+    #[serde(default = "default_true")]
+    pub cache_metering_enabled: bool,
+
+    /// 缓存计量条目容量（默认 262144，钳到 1024..=8388608，修改后需重启）。
+    #[serde(default = "default_cache_metering_capacity")]
+    pub cache_metering_capacity: usize,
+
+    /// 是否把缓存计量表落盘到 cache_dir/cache_metering.json（默认 false，修改后需重启）。
+    #[serde(default)]
+    pub cache_metering_persist_enabled: bool,
+
+    /// 是否记录 miss 归因（过期 / 容量淘汰墓碑表，默认 true，修改后需重启）。
+    #[serde(default = "default_true")]
+    pub cache_metering_miss_diagnostics: bool,
 
     /// 逐凭据模型列表缓存有效期秒数（默认 3600）。
     ///
@@ -473,6 +510,10 @@ fn default_upstream_total_timeout_secs() -> u64 {
     0
 }
 
+fn default_true_flag() -> bool {
+    true
+}
+
 fn default_load_balancing_mode() -> String {
     // 默认最少负载：把请求优先分给当前在途请求数最少的凭据，避免高优先级凭据被打爆。
     "least_conn".to_string()
@@ -512,6 +553,10 @@ fn default_self_heal_min_interval_secs() -> u64 {
 
 fn default_session_affinity_ttl_secs() -> u64 {
     3600
+}
+
+fn default_cache_metering_capacity() -> usize {
+    262_144
 }
 
 fn default_model_cache_ttl_secs() -> u64 {
@@ -584,6 +629,10 @@ impl Default for Config {
             update_auto_apply: false,
             update_auto_apply_time: default_update_auto_apply_time(),
             load_balancing_mode: default_load_balancing_mode(),
+            invert_priority: false,
+            proxy_auto_rotate_enabled: true,
+            proxy_direct_fallback_enabled: false,
+            balance_refresh_interval_secs: None,
             proxy_balancing_mode: default_proxy_balancing_mode(),
             account_throttle_failover: default_account_throttle_failover(),
             account_throttle_cooldown_secs: default_account_throttle_cooldown_secs(),
@@ -598,6 +647,11 @@ impl Default for Config {
             suspended_ban_keywords: Vec::new(),
             session_affinity_enabled: true,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            custom_headers: crate::model::custom_headers::default_custom_headers(),
+            cache_metering_enabled: true,
+            cache_metering_capacity: default_cache_metering_capacity(),
+            cache_metering_persist_enabled: false,
+            cache_metering_miss_diagnostics: true,
             model_cache_ttl_secs: default_model_cache_ttl_secs(),
             quota_reset_recovery_enabled: false,
             retry_mode: default_retry_mode(),
@@ -616,6 +670,29 @@ impl Default for Config {
 
 impl Config {
     /// 获取默认配置文件路径
+    /// 解析余额后台刷新间隔：配置字段优先，其次环境变量，缺省 300 秒；0 表示关闭
+    pub fn resolve_balance_refresh_interval(
+        &self,
+        env_value: Result<String, std::env::VarError>,
+    ) -> anyhow::Result<std::time::Duration> {
+        let seconds = if let Some(seconds) = self.balance_refresh_interval_secs {
+            seconds
+        } else {
+            match env_value {
+                Ok(value) => value.trim().parse::<u64>().context(
+                    "KIRO_RS_BALANCE_REFRESH_INTERVAL_SECS 必须是非负整数（秒，0 表示关闭）",
+                )?,
+                Err(std::env::VarError::NotPresent) => 300,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    anyhow::bail!(
+                        "KIRO_RS_BALANCE_REFRESH_INTERVAL_SECS 必须是有效的 Unicode 字符串"
+                    )
+                }
+            }
+        };
+        Ok(std::time::Duration::from_secs(seconds))
+    }
+
     pub fn default_config_path() -> &'static str {
         "config.json"
     }

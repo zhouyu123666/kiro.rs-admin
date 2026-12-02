@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useMemo } from "react";
 import {
   RefreshCw,
   LogOut,
@@ -33,6 +33,11 @@ import {
   List,
   Search,
   X,
+  ShieldAlert,
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown,
+  Filter,
 } from "lucide-react";
 
 function GithubIcon({ className }: { className?: string }) {
@@ -93,9 +98,11 @@ import {
   useSetLoadBalancingMode,
   useResetAllSuccessCount,
   useSetPriority,
+  useAuditSuspendedCredentials,
 } from "@/hooks/use-credentials";
 import { useUpdateCheck } from "@/hooks/use-update-check";
 import { useFailureStats } from "@/hooks/use-traces";
+import { useByCredential, useCredentialActivity } from "@/hooks/use-stats";
 import { useGroupOptions } from "@/hooks/use-groups";
 import { useRectSelect } from "@/hooks/use-rect-select";
 import {
@@ -166,8 +173,54 @@ const TIER_LABELS: Record<Tier, string> = {
 // 每页数量可选项；另有“全部”（pageSize = 0）由下拉单独追加
 const PAGE_SIZE_OPTIONS = [12, 24, 48, 96] as const;
 
+type CredentialSortKey =
+  | "priority"
+  | "id"
+  | "successCount"
+  | "failureCount"
+  | "lastUsedAt"
+  | "createdAt"
+  | "remaining"
+  | "todayCalls"
+  | "cacheHitRate";
+
+const SORT_LABELS: Record<CredentialSortKey, string> = {
+  priority: "优先级",
+  id: "ID",
+  successCount: "成功次数",
+  failureCount: "累计失败",
+  lastUsedAt: "最近使用",
+  createdAt: "加入时间",
+  remaining: "剩余额度",
+  todayCalls: "今日调用",
+  cacheHitRate: "24h 缓存命中",
+};
+
+/** 首次选中某字段时的默认方向：数量 / 时间类默认降序 */
+const SORT_DEFAULT_DESC: Record<CredentialSortKey, boolean> = {
+  priority: false,
+  id: false,
+  successCount: true,
+  failureCount: true,
+  lastUsedAt: true,
+  createdAt: true,
+  remaining: true,
+  todayCalls: true,
+  cacheHitRate: true,
+};
+
+type HideStatus = "disabled" | "cooling" | "quota" | "idle";
+
+const HIDE_STATUS_LABELS: Record<HideStatus, string> = {
+  disabled: "已禁用",
+  cooling: "冷却中",
+  quota: "额度耗尽",
+  idle: "从未使用",
+};
+
 export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
   const confirm = useConfirm();
+  const auditSuspended = useAuditSuspendedCredentials();
   const [addDialogOpen, setAddDialogOpen] = useState(false);
   const [batchImportDialogOpen, setBatchImportDialogOpen] = useState(false);
   const [batchEditDialogOpen, setBatchEditDialogOpen] = useState(false);
@@ -254,6 +307,19 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
   const setPriority = useSetPriority();
   const { data: updateCheck } = useUpdateCheck();
   const { data: failureStatsMap } = useFailureStats();
+  // 凭据活跃度（今日 / 近 60 秒）与近 24 小时缓存指标
+  const { data: activityMap } = useCredentialActivity();
+  const { data: credStats24h } = useByCredential({ range: "24h", granularity: "hour" });
+  const credCacheMap = useMemo(() => {
+    const m = new Map<number, { cacheReadTokens: number; cacheHitRate: number }>();
+    for (const c of credStats24h ?? []) {
+      m.set(c.credentialId, {
+        cacheReadTokens: c.cacheReadTokens ?? 0,
+        cacheHitRate: c.cacheHitRate ?? 0,
+      });
+    }
+    return m;
+  }, [credStats24h]);
   const groupOptions = useGroupOptions();
 
   // 分组筛选：'' = 全部；'__none__' = 仅显示未分组；其他 = 按分组名筛选
@@ -262,6 +328,39 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
   const [tierFilter, setTierFilter] = useState<Set<Tier>>(new Set());
   // 模糊搜索：按来源渠道（备注）/ 邮箱做大小写不敏感的子串匹配；空串 = 不限
   const [searchQuery, setSearchQuery] = useState("");
+  // 排序：priority = 服务端顺序（可拖拽调整优先级）；其他字段为本地排序，拖拽暂停
+  const [sortKey, setSortKey] = useState<CredentialSortKey>(() => {
+    const key = storage.getCredentialSort().key;
+    return key in SORT_LABELS ? (key as CredentialSortKey) : "priority";
+  });
+  const [sortDesc, setSortDesc] = useState<boolean>(
+    () => storage.getCredentialSort().desc,
+  );
+  const changeSort = (key: CredentialSortKey) => {
+    // 再次选中同一字段时切换方向
+    const desc = key === sortKey ? !sortDesc : SORT_DEFAULT_DESC[key];
+    setSortKey(key);
+    setSortDesc(desc);
+    storage.setCredentialSort(key, desc);
+  };
+  // 按状态隐藏（多选）
+  const [hiddenStatuses, setHiddenStatuses] = useState<Set<HideStatus>>(
+    () =>
+      new Set(
+        storage
+          .getCredentialHiddenStatuses()
+          .filter((v): v is HideStatus => v in HIDE_STATUS_LABELS),
+      ),
+  );
+  const toggleHiddenStatus = (st: HideStatus) => {
+    setHiddenStatuses((prev) => {
+      const next = new Set(prev);
+      if (next.has(st)) next.delete(st);
+      else next.add(st);
+      storage.setCredentialHiddenStatuses(Array.from(next));
+      return next;
+    });
+  };
   const toggleTier = (t: Tier) => {
     setTierFilter((prev) => {
       const next = new Set(prev);
@@ -294,13 +393,55 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
           (c.email ?? "").toLowerCase().includes(q),
       );
     }
+    if (hiddenStatuses.size > 0) {
+      out = out.filter((c) => {
+        const b = balanceMap.get(c.id) || c.balance;
+        return !(
+          (hiddenStatuses.has("disabled") && c.disabled) ||
+          (hiddenStatuses.has("cooling") &&
+            ((c.throttledRemainingSecs ?? 0) > 0 ||
+              (c.rateLimitedRemainingMs ?? 0) > 0)) ||
+          (hiddenStatuses.has("quota") &&
+            !!b &&
+            (b.remaining <= 0 || b.usagePercentage >= 100)) ||
+          (hiddenStatuses.has("idle") && !c.lastUsedAt)
+        );
+      });
+    }
+    if (sortKey !== "priority") {
+      const value = (c: (typeof out)[number]): number => {
+        switch (sortKey) {
+          case "id":
+            return c.id;
+          case "successCount":
+            return c.successCount;
+          case "failureCount":
+            return c.totalFailureCount ?? c.failureCount;
+          case "lastUsedAt":
+            return c.lastUsedAt ? Date.parse(c.lastUsedAt) : 0;
+          case "createdAt":
+            return c.createdAt ? Date.parse(c.createdAt) : 0;
+          case "remaining": {
+            const b = balanceMap.get(c.id) || c.balance;
+            return b ? b.remaining : Number.NEGATIVE_INFINITY;
+          }
+          case "todayCalls":
+            return activityMap?.[String(c.id)]?.todayCalls ?? 0;
+          case "cacheHitRate":
+            return credCacheMap.get(c.id)?.cacheHitRate ?? 0;
+        }
+      };
+      const dir = sortDesc ? -1 : 1;
+      out = [...out].sort((a, b) => (value(a) - value(b)) * dir || a.id - b.id);
+    }
     return out;
   })();
+  const dragEnabled = sortKey === "priority";
 
-  // 切换分组 / 分级筛选 / 搜索时复位到第 1 页，避免空页
+  // 切换分组 / 分级筛选 / 搜索 / 排序 / 状态隐藏时复位到第 1 页，避免空页
   useEffect(() => {
     setCurrentPage(1);
-  }, [groupFilter, tierFilter, searchQuery]);
+  }, [groupFilter, tierFilter, searchQuery, sortKey, sortDesc, hiddenStatuses]);
 
   // pageSize === 0 表示“全部”：单页容纳全部已筛选凭据
   const effectivePageSize =
@@ -523,7 +664,12 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     }
   };
 
+  const [batchDeleting, setBatchDeleting] = useState<{
+    current: number;
+    total: number;
+  } | null>(null);
   const handleBatchDelete = async () => {
+    if (batchDeleting) return;
     if (selectedIds.size === 0) {
       toast.error("请先选择要删除的凭据");
       return;
@@ -540,7 +686,9 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
       return;
     let s = 0,
       f = 0;
-    for (const id of ids) {
+    setBatchDeleting({ current: 0, total: ids.length });
+    for (const [index, id] of ids.entries()) {
+      setBatchDeleting({ current: index + 1, total: ids.length });
       try {
         await new Promise<void>((resolve, reject) => {
           deleteCredential(id, {
@@ -556,6 +704,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
         });
       } catch {}
     }
+    setBatchDeleting(null);
     if (f === 0) toast.success(`成功删除 ${s} 个凭据`);
     else toast.warning(`删除凭据：成功 ${s} 个，失败 ${f} 个`);
     deselectAll();
@@ -600,6 +749,29 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
   const openResponseTest = (ids: number[]) => {
     setResponseTestIds(ids);
     setResponseTestOpen(true);
+  };
+
+  // 用历史错误日志排查封号：命中封禁特征的凭据标记为封禁（只动已禁用的凭据）
+  const handleAuditSuspended = async () => {
+    if (
+      !(await confirm({
+        title: "按历史日志排查封号",
+        description:
+          "扫描已禁用凭据的历史错误日志，命中封禁特征的凭据会改标为「账号封禁」，不再参与自愈。是否继续？",
+        confirmText: "开始排查",
+      }))
+    )
+      return;
+    auditSuspended.mutate(
+      { onlyDisabled: true },
+      {
+        onSuccess: (r) =>
+          toast.success(
+            `已扫描 ${r.scannedCount} 个凭据，命中封禁 ${r.bannedCount} 个，更新 ${r.updatedCount} 个`,
+          ),
+        onError: (err) => toast.error(`排查失败: ${extractErrorMessage(err)}`),
+      },
+    );
   };
 
   const handleBatchForceRefresh = async () => {
@@ -1327,7 +1499,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
             <h2 className="text-lg font-semibold tracking-tight">凭据列表</h2>
             {data?.credentials && data.credentials.length > 0 && (
               <Badge variant="secondary">
-                {groupFilter || tierFilter.size > 0
+                {filteredCredentials.length !== data.credentials.length
                   ? `${filteredCredentials.length} / ${data.credentials.length}`
                   : data.credentials.length}
               </Badge>
@@ -1509,6 +1681,83 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
                 </DropdownMenuContent>
               </DropdownMenu>
 
+              {/* 排序 */}
+              <DropdownMenu modal={false}>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    title={
+                      dragEnabled
+                        ? "排序方式（当前为优先级顺序，可拖拽调整）"
+                        : "排序方式（非优先级排序时暂停拖拽）"
+                    }
+                    className="inline-flex h-8 w-full items-center justify-between gap-1 rounded-full border border-border bg-card/60 px-3 text-sm backdrop-blur hover:bg-accent sm:w-auto"
+                  >
+                    {sortKey === "priority" ? (
+                      <ArrowUpDown className="h-3.5 w-3.5 opacity-60" />
+                    ) : sortDesc ? (
+                      <ArrowDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <ArrowUp className="h-3.5 w-3.5" />
+                    )}
+                    <span className="truncate">{SORT_LABELS[sortKey]}</span>
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="min-w-[11rem]">
+                  <DropdownMenuLabel>排序（再次点击切换方向）</DropdownMenuLabel>
+                  {(Object.keys(SORT_LABELS) as CredentialSortKey[]).map((k) => (
+                    <DropdownMenuItem
+                      key={k}
+                      onSelect={(e) => {
+                        e.preventDefault();
+                        changeSort(k);
+                      }}
+                      className="justify-between gap-2"
+                    >
+                      <span>{SORT_LABELS[k]}</span>
+                      {sortKey === k && k !== "priority" &&
+                        (sortDesc ? (
+                          <ArrowDown className="h-3.5 w-3.5" />
+                        ) : (
+                          <ArrowUp className="h-3.5 w-3.5" />
+                        ))}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+
+              {/* 按状态隐藏 */}
+              <DropdownMenu modal={false}>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    title="按状态隐藏凭据"
+                    className="inline-flex h-8 w-full items-center justify-between gap-1 rounded-full border border-border bg-card/60 px-3 text-sm backdrop-blur hover:bg-accent sm:w-auto"
+                  >
+                    <Filter className="h-3.5 w-3.5 opacity-60" />
+                    <span className="truncate">
+                      {hiddenStatuses.size > 0 ? `已隐藏 ·${hiddenStatuses.size}` : "状态"}
+                    </span>
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="min-w-[10rem]">
+                  <DropdownMenuLabel>隐藏以下状态</DropdownMenuLabel>
+                  {(Object.keys(HIDE_STATUS_LABELS) as HideStatus[]).map((st) => (
+                    <DropdownMenuItem
+                      key={st}
+                      onSelect={(e) => {
+                        e.preventDefault();
+                        toggleHiddenStatus(st);
+                      }}
+                      className="gap-2"
+                    >
+                      <Checkbox checked={hiddenStatuses.has(st)} />
+                      <span>{HIDE_STATUS_LABELS[st]}</span>
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+
               {/* 卡片 / 列表 视图切换（iOS 分段控件） */}
               <div className="col-span-2 inline-flex h-8 shrink-0 items-center justify-self-start rounded-full border border-border bg-card/60 p-0.5 backdrop-blur sm:col-span-1">
                 <button
@@ -1576,10 +1825,12 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
                     size="sm"
                     variant="destructive"
                     className="w-full sm:w-auto"
-                    disabled={selectedIds.size === 0}
+                    disabled={selectedIds.size === 0 || batchDeleting !== null}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                    删除
+                    {batchDeleting
+                      ? `删除中 ${batchDeleting.current}/${batchDeleting.total}`
+                      : "删除"}
                   </Button>
                   <span className="mx-1 hidden h-5 w-px bg-border/70 sm:inline-block" />
                 </>
@@ -1731,6 +1982,16 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
                     IP 代理池管理
                   </DropdownMenuItem>
                   <DropdownMenuItem
+                    disabled={auditSuspended.isPending}
+                    onSelect={(e) => {
+                      e.preventDefault();
+                      handleAuditSuspended();
+                    }}
+                  >
+                    <ShieldAlert />
+                    {auditSuspended.isPending ? "排查中…" : "按历史日志排查封号"}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
                     disabled={
                       resetAllSuccess.isPending || !data?.credentials?.length
                     }
@@ -1835,6 +2096,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
             >
               <SortableContext
                 items={currentPageIds}
+                disabled={!dragEnabled}
                 strategy={
                   viewMode === "list"
                     ? verticalListSortingStrategy
@@ -1865,6 +2127,8 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
                         handleRefreshBalance(credential.id)
                       }
                       failureStats={failureStatsMap?.[String(credential.id)]}
+                      activity={activityMap?.[String(credential.id)]}
+                      cache24h={credCacheMap.get(credential.id)}
                       onTestResponse={(id) => openResponseTest([id])}
                       privacyMode={privacyMode}
                     />

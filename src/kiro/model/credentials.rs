@@ -90,6 +90,19 @@ pub struct KiroCredentials {
     #[serde(default = "default_rpm_limit")]
     pub rpm_limit: u32,
 
+    /// 负载因子（balanced 模式下的平滑加权轮询权重）。默认 10；0 视为 10。
+    /// 兼容旧字段名 `weight`。
+    #[serde(
+        default = "default_load_factor",
+        skip_serializing_if = "is_default_load_factor",
+        alias = "weight"
+    )]
+    pub load_factor: u32,
+
+    /// 凭据创建时间（RFC3339）。旧凭据缺失时保持 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+
     /// 凭据级 Region 配置（用于 OIDC token 刷新）
     /// 未配置时回退到 config.json 的全局 region
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -123,6 +136,10 @@ pub struct KiroCredentials {
     /// 未配置时回退到全局代理配置
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_url: Option<String>,
+
+    /// 代理是否由自动轮换写入（用于区分用户显式配置的直连与自动回退直连）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proxy_auto_assigned: bool,
 
     /// 凭据级代理认证用户名（可选）
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -183,6 +200,28 @@ fn default_rpm_limit() -> u32 {
     10
 }
 
+/// load_factor 缺省值
+pub const DEFAULT_LOAD_FACTOR: u32 = 10;
+
+fn default_load_factor() -> u32 {
+    DEFAULT_LOAD_FACTOR
+}
+
+fn is_default_load_factor(value: &u32) -> bool {
+    *value == DEFAULT_LOAD_FACTOR || *value == 0
+}
+
+impl KiroCredentials {
+    /// 参与平滑加权轮询的有效负载因子（0 视为默认值 10）
+    pub fn effective_load_factor(&self) -> u32 {
+        if self.load_factor == 0 {
+            DEFAULT_LOAD_FACTOR
+        } else {
+            self.load_factor
+        }
+    }
+}
+
 /// 仅显示长度，不暴露明文。例如 `Some(42 chars)` 或 `None`。
 fn fmt_redacted(value: &Option<String>) -> String {
     match value {
@@ -211,6 +250,8 @@ impl std::fmt::Debug for KiroCredentials {
             .field("scopes", &self.scopes)
             .field("priority", &self.priority)
             .field("rpm_limit", &self.rpm_limit)
+            .field("load_factor", &self.load_factor)
+            .field("created_at", &self.created_at)
             .field("region", &self.region)
             .field("auth_region", &self.auth_region)
             .field("api_region", &self.api_region)
@@ -218,6 +259,7 @@ impl std::fmt::Debug for KiroCredentials {
             .field("email", &self.email)
             .field("subscription_title", &self.subscription_title)
             .field("proxy_url", &self.proxy_url)
+            .field("proxy_auto_assigned", &self.proxy_auto_assigned)
             .field("proxy_username", &self.proxy_username)
             .field("proxy_password", &fmt_redacted(&self.proxy_password))
             .field("disabled", &self.disabled)
@@ -947,6 +989,8 @@ mod tests {
             scopes: None,
             priority: 0,
             rpm_limit: 10,
+            load_factor: 10,
+            created_at: None,
             region: None,
             auth_region: None,
             api_region: None,
@@ -954,6 +998,7 @@ mod tests {
             email: None,
             subscription_title: None,
             proxy_url: None,
+            proxy_auto_assigned: false,
             proxy_username: None,
             proxy_password: None,
             disabled: false,
@@ -1188,6 +1233,8 @@ mod tests {
             scopes: None,
             priority: 0,
             rpm_limit: 10,
+            load_factor: 10,
+            created_at: None,
             region: Some("eu-west-1".to_string()),
             auth_region: None,
             api_region: None,
@@ -1195,6 +1242,7 @@ mod tests {
             email: None,
             subscription_title: None,
             proxy_url: None,
+            proxy_auto_assigned: false,
             proxy_username: None,
             proxy_password: None,
             disabled: false,
@@ -1228,6 +1276,8 @@ mod tests {
             scopes: None,
             priority: 0,
             rpm_limit: 10,
+            load_factor: 10,
+            created_at: None,
             region: None,
             auth_region: None,
             api_region: None,
@@ -1235,6 +1285,7 @@ mod tests {
             email: None,
             subscription_title: None,
             proxy_url: None,
+            proxy_auto_assigned: false,
             proxy_username: None,
             proxy_password: None,
             disabled: false,
@@ -1351,6 +1402,8 @@ mod tests {
             scopes: None,
             priority: 3,
             rpm_limit: 10,
+            load_factor: 10,
+            created_at: None,
             region: Some("us-west-2".to_string()),
             auth_region: None,
             api_region: None,
@@ -1358,6 +1411,7 @@ mod tests {
             email: None,
             subscription_title: None,
             proxy_url: None,
+            proxy_auto_assigned: false,
             proxy_username: None,
             proxy_password: None,
             disabled: false,

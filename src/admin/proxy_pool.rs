@@ -302,6 +302,16 @@ impl ProxyPoolManager {
             .collect()
     }
 
+    /// URL 是否已登记到池内且被判定不可用（已禁用或健康检查失败）。
+    /// 未登记的地址没有探测记录，返回 false（不做推断）。
+    pub fn is_known_unavailable(&self, url: &str) -> bool {
+        self.entries
+            .lock()
+            .iter()
+            .find(|e| e.url == url)
+            .is_some_and(|e| !e.enabled || e.health == ProxyHealth::Unhealthy)
+    }
+
     fn clear_runtime_for_urls(&self, urls: &[String]) {
         if urls.is_empty() {
             return;

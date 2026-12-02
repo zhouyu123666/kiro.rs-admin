@@ -18,6 +18,9 @@ use crate::kiro::provider::KiroProvider;
 
 use super::cache_metering::SharedCacheMeter;
 use super::types::ErrorResponse;
+use crate::model::custom_headers::{
+    CustomHeadersManager, HeaderInterpolationContext, ResponseMeta, SharedResponseMeta,
+};
 
 /// 命中的鉴权上下文（注入到请求扩展，供 handler 记录用量）
 #[derive(Clone, Debug)]
@@ -28,6 +31,10 @@ pub struct KeyContext {
     pub group: Option<String>,
     /// 命中的入口 Key 类型。
     pub key_source: TraceKeySource,
+    /// 客户端 IP（转发头优先，回落到 TCP 对端）
+    pub client_ip: Option<String>,
+    /// 响应元数据（预生成 trace_id，handler 回写 model / credential_id，用于自定义响应头）
+    pub response_meta: SharedResponseMeta,
 }
 
 /// 应用共享状态
@@ -52,6 +59,8 @@ pub struct AppState {
     pub trace_store: Option<SharedTraceStore>,
     /// 模型映射（OpenAI 兼容层请求时把源模型名转发到目标模型名）
     pub model_mappings: Option<crate::admin::SharedModelMappingManager>,
+    /// 自定义响应头规则（可热更新）
+    pub custom_headers: Option<CustomHeadersManager>,
 }
 
 impl AppState {
@@ -71,7 +80,14 @@ impl AppState {
             cache_meter: None,
             trace_store: None,
             model_mappings: None,
+            custom_headers: None,
         }
+    }
+
+    /// 注入自定义响应头管理器
+    pub fn with_custom_headers(mut self, headers: Option<CustomHeadersManager>) -> Self {
+        self.custom_headers = headers;
+        self
     }
 
     /// 当前生效的工具兼容模式：有上游 provider 时实时读取（支持 Admin 热切换），
@@ -130,32 +146,87 @@ impl AppState {
 /// [`KeyContext`]，供 handler 记录用量时使用。
 pub async fn auth_middleware(
     State(state): State<AppState>,
-    mut request: Request<Body>,
+    request: Request<Body>,
     next: Next,
 ) -> Response {
+    let meta: SharedResponseMeta = Arc::new(parking_lot::Mutex::new(ResponseMeta {
+        trace_id: uuid::Uuid::new_v4().to_string(),
+        ..Default::default()
+    }));
+    let client_ip = auth::extract_client_ip(&request);
+    let (mut resp, key_ctx) = authenticate(&state, request, next, meta.clone(), client_ip.clone()).await;
+    if let Some(mgr) = &state.custom_headers {
+        let m = meta.lock().clone();
+        let ctx = HeaderInterpolationContext {
+            trace_id: &m.trace_id,
+            model: m.model.as_deref().unwrap_or(""),
+            key_id: key_ctx.as_ref().map(|k| k.0),
+            group: key_ctx.as_ref().and_then(|k| k.1.as_deref()),
+            credential_id: m.credential_id.filter(|id| *id > 0),
+            client_ip: client_ip.as_deref(),
+        };
+        mgr.attach_to_response(&mut resp, &ctx);
+    }
+    resp
+}
+
+/// 鉴权并执行后续 handler；返回响应与命中的 (key_id, group)
+async fn authenticate(
+    state: &AppState,
+    mut request: Request<Body>,
+    next: Next,
+    response_meta: SharedResponseMeta,
+    client_ip: Option<String>,
+) -> (Response, Option<(u64, Option<String>)>) {
     let presented = match auth::extract_api_key(&request) {
         Some(k) => k,
         None => {
             let error = ErrorResponse::authentication_error();
-            return (StatusCode::UNAUTHORIZED, Json(error)).into_response();
+            return ((StatusCode::UNAUTHORIZED, Json(error)).into_response(), None);
         }
     };
 
     // 所有 Key 统一走客户端 Key 管理器校验
     if let Some(mgr) = &state.client_keys {
-        if let Some(id) = mgr.verify_and_touch(&presented) {
-            let group = mgr.group_of(id);
-            request.extensions_mut().insert(KeyContext {
-                key_id: id,
-                group,
-                key_source: TraceKeySource::ClientKey,
-            });
-            return next.run(request).await;
+        use crate::admin::client_keys::KeyAuth;
+        match mgr.verify_and_touch_ex(&presented) {
+            KeyAuth::Ok(id) => {
+                let group = mgr.group_of(id);
+                request.extensions_mut().insert(KeyContext {
+                    key_id: id,
+                    group: group.clone(),
+                    key_source: TraceKeySource::ClientKey,
+                    client_ip,
+                    response_meta,
+                });
+                return (next.run(request).await, Some((id, group)));
+            }
+            KeyAuth::OverLimit { used, limit, .. } => {
+                let error = ErrorResponse::new(
+                    "rate_limit_error",
+                    format!(
+                        "该 API Key 已达到积分使用上限（已用 {:.2} / 上限 {:.2}），请联系管理员调整额度或重置统计",
+                        used, limit
+                    ),
+                );
+                return ((StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response(), None);
+            }
+            KeyAuth::CallsOverLimit { used, limit, .. } => {
+                let error = ErrorResponse::new(
+                    "rate_limit_error",
+                    format!(
+                        "该 API Key 已达到有效调用次数上限（已用 {} / 上限 {}），请联系管理员调整额度或重置统计",
+                        used, limit
+                    ),
+                );
+                return ((StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response(), None);
+            }
+            KeyAuth::NotFound => {}
         }
     }
 
     let error = ErrorResponse::authentication_error();
-    (StatusCode::UNAUTHORIZED, Json(error)).into_response()
+    ((StatusCode::UNAUTHORIZED, Json(error)).into_response(), None)
 }
 
 /// CORS 中间件层

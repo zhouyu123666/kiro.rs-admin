@@ -3,12 +3,13 @@ import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Activity, Calendar, Coins, Cpu, KeyRound, Server } from 'lucide-react'
-import { useByCredential, useByModel, useOverview, useTimeSeries } from '@/hooks/use-stats'
+import { useByCredential, useByKey, useByModel, useOverview, useTimeSeries } from '@/hooks/use-stats'
 import { useClientKeys } from '@/hooks/use-client-keys'
 import { useGroupOptions } from '@/hooks/use-groups'
 import type {
   ClientKeyItem,
   CredentialDistribution,
+  KeyDistribution,
   ModelDistribution,
   StatsFilter,
   StatsGranularity,
@@ -83,6 +84,7 @@ export function OverviewPage() {
   const { data: series } = useTimeSeries(filters.timeFilter, filters.statsFilter)
   const { data: byModel } = useByModel(filters.timeFilter, filters.statsFilter)
   const { data: byCred } = useByCredential(filters.timeFilter, filters.statsFilter)
+  const { data: byKey } = useByKey(filters.timeFilter, filters.statsFilter)
   const seriesData = useMemo(() => series ?? [], [series])
   const modelData = useMemo(() => byModel ?? [], [byModel])
   const credData = useMemo(() => byCred ?? [], [byCred])
@@ -128,7 +130,64 @@ export function OverviewPage() {
         timeText={timeLabel(filters.timeFilter)}
         groupFilterActive={groupFilterActive}
       />
+      <KeyDistributionPanel data={byKey ?? []} timeText={timeLabel(filters.timeFilter)} />
     </div>
+  )
+}
+
+function formatRate(r?: number): string {
+  if (r == null || !Number.isFinite(r)) return '-'
+  return `${(r * 100).toFixed(1)}%`
+}
+
+function KeyDistributionPanel({ data, timeText }: { data: KeyDistribution[]; timeText: string }) {
+  return (
+    <Card className="mb-6">
+      <CardContent className="p-4 sm:p-5">
+        <div className="mb-3 flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+          <h2 className="text-base font-semibold tracking-tight">按入口 Key 分布</h2>
+          <span className="text-[11px] text-muted-foreground">{timeText} · 不受入口 Key 筛选影响</span>
+        </div>
+        {data.length === 0 ? (
+          <p className="py-6 text-center text-[12px] text-muted-foreground">暂无数据</p>
+        ) : (
+          <div className="max-h-72 overflow-auto text-[12px]">
+            <table className="w-full min-w-[720px]">
+              <thead className="text-muted-foreground">
+                <tr>
+                  <th className="pb-1 text-left font-medium">Key</th>
+                  <th className="text-right font-medium">调用</th>
+                  <th className="text-right font-medium">异常</th>
+                  <th className="text-right font-medium">输入</th>
+                  <th className="text-right font-medium">输出</th>
+                  <th className="text-right font-medium">缓存读</th>
+                  <th className="text-right font-medium">缓存写</th>
+                  <th className="text-right font-medium" title="cacheRead / (input + cacheCreation + cacheRead)">命中率</th>
+                  <th className="text-right font-medium">Credit</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.map((k) => (
+                  <tr key={k.keyId} className="border-t border-border/40">
+                    <td className="max-w-[200px] truncate py-1">{k.name}</td>
+                    <td className="text-right tabular-nums">{formatNumber(k.calls)}</td>
+                    <td className={cn('text-right tabular-nums', k.errors > 0 && 'text-destructive')}>
+                      {formatNumber(k.errors)}
+                    </td>
+                    <td className="text-right tabular-nums">{formatNumber(k.inputTokens)}</td>
+                    <td className="text-right tabular-nums">{formatNumber(k.outputTokens)}</td>
+                    <td className="text-right tabular-nums">{formatNumber(k.cacheReadTokens)}</td>
+                    <td className="text-right tabular-nums">{formatNumber(k.cacheCreationTokens)}</td>
+                    <td className="text-right tabular-nums">{formatRate(k.cacheHitRate)}</td>
+                    <td className="text-right tabular-nums">{formatCredits(k.credits)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </CardContent>
+    </Card>
   )
 }
 
@@ -616,6 +675,34 @@ function CredentialPanel({ data }: { data: CredentialDistribution[] }) {
           </span>
         </div>
         <CredentialBarChart data={data} />
+        {data.length > 0 && (
+          <div className="mt-3 max-h-32 overflow-auto text-[12px]">
+            <table className="w-full min-w-[420px]">
+              <thead className="text-muted-foreground">
+                <tr>
+                  <th className="pb-1 text-left font-medium">凭据</th>
+                  <th className="text-right font-medium">调用</th>
+                  <th className="text-right font-medium">缓存读</th>
+                  <th className="text-right font-medium" title="cacheRead / (input + cacheCreation + cacheRead)">命中率</th>
+                  <th className="text-right font-medium">Credit</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.map((c) => (
+                  <tr key={c.credentialId} className="border-t border-border/40">
+                    <td className="max-w-[160px] truncate py-1">
+                      #{c.credentialId}{c.email ? ` ${c.email}` : ''}
+                    </td>
+                    <td className="text-right tabular-nums">{formatNumber(c.calls)}</td>
+                    <td className="text-right tabular-nums">{formatNumber(c.cacheReadTokens ?? 0)}</td>
+                    <td className="text-right tabular-nums">{formatRate(c.cacheHitRate)}</td>
+                    <td className="text-right tabular-nums">{formatCredits(c.credits ?? 0)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </CardContent>
     </Card>
   )

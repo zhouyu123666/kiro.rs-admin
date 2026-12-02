@@ -2,6 +2,8 @@ const API_KEY_STORAGE_KEY = 'adminApiKey'
 const CREDENTIAL_VIEW_KEY = 'credentialView'
 const CREDENTIAL_PAGE_SIZE_KEY = 'credentialPageSize'
 const PRIVACY_MODE_KEY = 'privacyMode'
+const CREDENTIAL_SORT_KEY = 'credentialSort'
+const CREDENTIAL_HIDDEN_STATUS_KEY = 'credentialHiddenStatuses'
 
 export type CredentialView = 'card' | 'list'
 
@@ -36,4 +38,29 @@ export const storage = {
   },
   setPrivacyMode: (enabled: boolean) =>
     localStorage.setItem(PRIVACY_MODE_KEY, String(enabled)),
+
+  // 凭据列表排序（字段 + 方向），默认按优先级
+  getCredentialSort: (): { key: string; desc: boolean } => {
+    try {
+      const raw = JSON.parse(localStorage.getItem(CREDENTIAL_SORT_KEY) ?? 'null')
+      if (raw && typeof raw.key === 'string' && typeof raw.desc === 'boolean') return raw
+    } catch {
+      // 忽略损坏的存储值
+    }
+    return { key: 'priority', desc: false }
+  },
+  setCredentialSort: (key: string, desc: boolean) =>
+    localStorage.setItem(CREDENTIAL_SORT_KEY, JSON.stringify({ key, desc })),
+
+  // 凭据列表按状态隐藏
+  getCredentialHiddenStatuses: (): string[] => {
+    try {
+      const raw = JSON.parse(localStorage.getItem(CREDENTIAL_HIDDEN_STATUS_KEY) ?? '[]')
+      return Array.isArray(raw) ? raw.filter((v) => typeof v === 'string') : []
+    } catch {
+      return []
+    }
+  },
+  setCredentialHiddenStatuses: (statuses: string[]) =>
+    localStorage.setItem(CREDENTIAL_HIDDEN_STATUS_KEY, JSON.stringify(statuses)),
 }

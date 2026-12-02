@@ -5,7 +5,8 @@ use std::time::Instant;
 
 use crate::admin::client_keys::SharedClientKeyManager;
 use crate::admin::trace_db::{
-    SharedTraceStore, TraceAttempt, TraceKeySource, TraceRecord, TraceSink, TraceStage, outcome,
+    SharedTraceStore, TraceAttempt, TraceKeySource, TraceRecord, TraceRoute, TraceSink, TraceStage,
+    outcome, usage_source,
 };
 use crate::admin::usage_stats::{SharedAggregator, SharedRecorder, UsageRecord};
 use crate::kiro::model::events::Event;
@@ -134,6 +135,9 @@ pub(crate) struct RequestTracer {
     ts: String,
     key_id: u64,
     key_source: TraceKeySource,
+    client_ip: Option<String>,
+    /// 与自定义响应头共享的元数据（回写 model / 最终凭据）
+    response_meta: crate::model::custom_headers::SharedResponseMeta,
     model: String,
     is_stream: bool,
     started_at: Instant,
@@ -142,6 +146,14 @@ pub(crate) struct RequestTracer {
     attempts: parking_lot::Mutex<Vec<TraceAttempt>>,
     /// 各处理阶段耗时（按 mark_stage 调用顺序累积）
     stages: parking_lot::Mutex<Vec<TraceStage>>,
+    /// 首次选号的路由决策（重试换号不覆盖）
+    route: parking_lot::Mutex<Option<TraceRoute>>,
+    /// 客户端原始思考配置与实际下发给上游的思考控制
+    thinking_request: parking_lot::Mutex<Option<(String, String)>>,
+    /// 上游实际返回的思考形式与字符数
+    returned_thinking: parking_lot::Mutex<Option<(&'static str, u64)>>,
+    /// 最终终止原因
+    stop_reason: parking_lot::Mutex<Option<String>>,
 }
 
 /// 本次请求的用量快照（落入 trace 行，与 usage_log 同源）
@@ -152,6 +164,17 @@ pub(crate) struct TraceUsage {
     pub cache_creation_tokens: u64,
     pub cache_read_tokens: u64,
     pub credits: f64,
+    /// 用量来源（usage_source::*）；None 表示无用量（错误早退）
+    pub source: Option<&'static str>,
+}
+
+/// 由本地缓存计量结果推断用量来源。上游不下发 token 用量，所以只有估算和无两种。
+fn usage_source_of(cache_usage: &super::cache_metering::CacheUsage) -> &'static str {
+    if cache_usage.cache_covered_est > 0 {
+        usage_source::SIMULATED
+    } else {
+        usage_source::NONE
+    }
 }
 
 impl TraceUsage {
@@ -169,19 +192,56 @@ struct RequestTraceOptions {
 
 impl RequestTracer {
     fn new(state: &AppState, options: RequestTraceOptions) -> Self {
+        let response_meta = options.key_ctx.response_meta.clone();
+        let trace_id = {
+            let mut meta = response_meta.lock();
+            meta.model = Some(options.model.clone());
+            if meta.trace_id.is_empty() {
+                meta.trace_id = Uuid::new_v4().to_string();
+            }
+            meta.trace_id.clone()
+        };
         Self {
             store: state.trace_store.clone(),
-            trace_id: Uuid::new_v4().to_string(),
+            trace_id,
             ts: Utc::now().to_rfc3339(),
             key_id: options.key_ctx.key_id,
             key_source: options.key_ctx.key_source,
+            client_ip: options.key_ctx.client_ip,
+            response_meta,
             model: options.model,
             is_stream: options.is_stream,
             started_at: Instant::now(),
             first_token_at: parking_lot::Mutex::new(None),
             attempts: parking_lot::Mutex::new(Vec::new()),
             stages: parking_lot::Mutex::new(Vec::new()),
+            route: parking_lot::Mutex::new(None),
+            thinking_request: parking_lot::Mutex::new(None),
+            returned_thinking: parking_lot::Mutex::new(None),
+            stop_reason: parking_lot::Mutex::new(None),
         }
+    }
+
+    /// 记录客户端原始思考配置与实际下发给上游的思考控制
+    pub(crate) fn set_thinking_request(&self, client: String, upstream: String) {
+        *self.thinking_request.lock() = Some((client, upstream));
+    }
+
+    /// 记录上游实际返回的思考形式与字符数
+    pub(crate) fn set_returned_thinking(&self, mode: &'static str, chars: u64) {
+        *self.returned_thinking.lock() = Some((mode, chars));
+    }
+
+    /// 记录最终终止原因
+    pub(crate) fn set_stop_reason(&self, reason: impl Into<String>) {
+        *self.stop_reason.lock() = Some(reason.into());
+    }
+
+    /// 流式收尾前，从 StreamContext 抄录思考返回情况与终止原因
+    fn capture_stream_outcome(&self, ctx: &StreamContext) {
+        let (mode, chars) = ctx.returned_thinking();
+        self.set_returned_thinking(mode, chars);
+        self.set_stop_reason(ctx.final_stop_reason());
     }
 
     /// 标记首个可发送的内容到达（幂等，仅记录第一次）
@@ -230,6 +290,28 @@ impl RequestTracer {
             .first_token_at
             .lock()
             .map(|t| t.duration_since(self.started_at).as_millis() as u64);
+        let route = self.route.lock().take();
+        let (client_effort, upstream_effort) = match self.thinking_request.lock().take() {
+            Some((c, u)) => (Some(c), Some(u)),
+            None => (None, None),
+        };
+        let (returned_thinking_mode, returned_thinking_chars) =
+            match *self.returned_thinking.lock() {
+                Some((mode, chars)) => (Some(mode.to_string()), Some(chars)),
+                None if final_status == "success" => (
+                    Some(crate::admin::trace_db::returned_thinking_mode::NONE.to_string()),
+                    Some(0),
+                ),
+                None => (None, None),
+            };
+        let thinking_match = super::converter::compute_thinking_match(
+            client_effort.as_deref(),
+            upstream_effort.as_deref(),
+            returned_thinking_mode.as_deref(),
+            returned_thinking_chars.unwrap_or(0),
+            final_status,
+        )
+        .map(str::to_string);
         let rec = TraceRecord {
             trace_id: self.trace_id.clone(),
             ts: self.ts.clone(),
@@ -251,6 +333,17 @@ impl RequestTracer {
             credits: usage.credits,
             first_token_ms,
             stages: std::mem::take(&mut *self.stages.lock()),
+            session_id: route.as_ref().and_then(|r| r.session_id.clone()),
+            sticky_outcome: route.as_ref().map(|r| r.sticky_outcome.to_string()),
+            previous_credential_id: route.as_ref().and_then(|r| r.previous_credential_id),
+            usage_source: usage.source.map(str::to_string),
+            client_ip: self.client_ip.clone(),
+            client_effort,
+            upstream_effort,
+            returned_thinking_mode,
+            returned_thinking_chars,
+            thinking_match,
+            stop_reason: self.stop_reason.lock().take(),
             attempts,
         };
         store.insert(&rec);
@@ -259,11 +352,21 @@ impl RequestTracer {
 
 impl TraceSink for RequestTracer {
     fn on_attempt(&self, attempt: TraceAttempt) {
+        if attempt.credential_id > 0 {
+            self.response_meta.lock().credential_id = Some(attempt.credential_id);
+        }
         self.attempts.lock().push(attempt);
     }
 
     fn on_stage(&self, stage: TraceStage) {
         self.stages.lock().push(stage);
+    }
+
+    fn on_route(&self, route: TraceRoute) {
+        let mut slot = self.route.lock();
+        if slot.is_none() {
+            *slot = Some(route);
+        }
     }
 }
 
@@ -336,13 +439,16 @@ fn count_image_budget(payload: &super::types::MessagesRequest) -> ImageBudget {
 /// 将 KiroProvider 错误映射为 HTTP 响应
 pub(super) fn map_provider_error(err: Error) -> Response {
     if let Some(rate_limit) = err.downcast_ref::<crate::kiro::error::UpstreamRateLimitError>() {
-        tracing::warn!(error = %err, "上游限流（映射为 429）");
+        let message = if rate_limit.is_local() {
+            tracing::warn!(error = %err, "本地单账号 RPM 限流（映射为 429）");
+            "Gateway per-account rate limit reached. Retry later."
+        } else {
+            tracing::warn!(error = %err, "上游限流（映射为 429）");
+            "Upstream rate limit exceeded. Retry later."
+        };
         let mut response = (
             StatusCode::TOO_MANY_REQUESTS,
-            Json(ErrorResponse::new(
-                "rate_limit_error",
-                "Upstream rate limit exceeded. Retry later.",
-            )),
+            Json(ErrorResponse::new("rate_limit_error", message)),
         )
             .into_response();
         if let Some(value) = rate_limit
@@ -871,6 +977,8 @@ pub async fn post_messages(
         }
     };
 
+    // 思考三段核对的第一段：必须在模型名后缀覆写 thinking 之前取
+    let client_effort = super::converter::describe_client_effort(&payload);
     // 检测模型名是否包含 "thinking" 后缀，若包含则覆写 thinking 配置
     override_thinking_from_model_name(&mut payload);
 
@@ -968,6 +1076,7 @@ pub async fn post_messages(
         profile_arn: None,
         additional_model_request_fields: conversion_result.additional_model_request_fields,
     };
+    let upstream_thinking = conversion_result.upstream_thinking;
 
     let request_body = match serde_json::to_string(&kiro_request) {
         Ok(body) => body,
@@ -1044,6 +1153,7 @@ pub async fn post_messages(
     ));
     tracer.mark_stage("convert", stage_convert_ms);
     tracer.mark_stage("serialize", stage_serialize_ms);
+    tracer.set_thinking_request(client_effort, upstream_thinking);
 
     if is_stream {
         // 流式响应
@@ -1286,6 +1396,7 @@ fn create_sse_stream(
                                 .unwrap_or_default();
                             final_events.extend(ctx.generate_interrupted_final_events());
                             record_stream_usage(&hook, &ctx, credential_id, "error");
+                            tracer.capture_stream_outcome(&ctx);
                             // 已开始返回内容后上游断流：标记为 interrupted，带已发送字节数
                             tracer.finalize(
                                 "interrupted",
@@ -1309,6 +1420,7 @@ fn create_sse_stream(
                                 None => final_events,
                             };
                             tracer.mark_first_content(&final_events);
+                            tracer.capture_stream_outcome(&ctx);
                             if let Some(message) = ctx.tool_stream_refusal_message() {
                                 // 拒答打断了参数已逐片转发的工具调用：以 error 结束，不记成功。
                                 record_stream_usage(&hook, &ctx, credential_id, "error");
@@ -1405,6 +1517,7 @@ fn stream_trace_usage(ctx: &StreamContext) -> TraceUsage {
         } else {
             0.0
         },
+        source: Some(usage_source_of(&ctx.cache_usage)),
     }
 }
 
@@ -1693,6 +1806,34 @@ async fn handle_non_stream_request(
     let native_thinking =
         super::stream::collapse_repeated_short_line_floods(&native_thinking).into_owned();
 
+    // 记录上游实际返回的思考形式（客户端未启用 thinking 时原生推理被网关丢弃，记为 suppressed）
+    {
+        use crate::admin::trace_db::returned_thinking_mode as rtm;
+        let native_chars = native_thinking.chars().count() as u64;
+        let redacted_chars: u64 = native_redacted_thinking
+            .iter()
+            .map(|r| r.chars().count() as u64)
+            .sum();
+        let returned = if !thinking_enabled && native_chars + redacted_chars > 0 {
+            Some((rtm::SUPPRESSED, native_chars + redacted_chars))
+        } else if native_chars > 0 {
+            Some((rtm::NATIVE, native_chars + redacted_chars))
+        } else if redacted_chars > 0 {
+            Some((rtm::REDACTED, redacted_chars))
+        } else if thinking_enabled {
+            super::stream::extract_thinking_from_complete_text(&text_content)
+                .0
+                .map(|t| (rtm::TAG, t.chars().count() as u64))
+                .filter(|(_, n)| *n > 0)
+        } else {
+            None
+        };
+        if let Some((mode, chars)) = returned {
+            tracer.set_returned_thinking(mode, chars);
+        }
+    }
+    tracer.set_stop_reason(stop_reason.clone());
+
     // 构建响应内容
     let mut content = build_non_stream_content(
         thinking_enabled,
@@ -1743,6 +1884,7 @@ async fn handle_non_stream_request(
                 } else {
                     0.0
                 },
+                source: Some(usage_source_of(&metering.cache_usage)),
             },
         );
         return (
@@ -1799,6 +1941,7 @@ async fn handle_non_stream_request(
 
     // decode=读响应体 + 解析事件流的耗时（非流式路径）
     tracer.mark_stage("decode", stage_decode_start.elapsed());
+    let source = usage_source_of(&metering.cache_usage);
     metering.commit_cache();
     hook.record(
         credential_id,
@@ -1824,6 +1967,7 @@ async fn handle_non_stream_request(
             } else {
                 0.0
             },
+            source: Some(source),
         },
     );
     (StatusCode::OK, Json(response_body)).into_response()
@@ -2047,6 +2191,8 @@ pub async fn post_messages_cc(
         }
     };
 
+    // 思考三段核对的第一段：必须在模型名后缀覆写 thinking 之前取
+    let client_effort = super::converter::describe_client_effort(&payload);
     // 检测模型名是否包含 "thinking" 后缀，若包含则覆写 thinking 配置
     override_thinking_from_model_name(&mut payload);
 
@@ -2143,6 +2289,7 @@ pub async fn post_messages_cc(
         profile_arn: None,
         additional_model_request_fields: conversion_result.additional_model_request_fields,
     };
+    let upstream_thinking = conversion_result.upstream_thinking;
 
     let request_body = match serde_json::to_string(&kiro_request) {
         Ok(body) => body,
@@ -2214,6 +2361,7 @@ pub async fn post_messages_cc(
     ));
     tracer.mark_stage("convert", stage_convert_ms);
     tracer.mark_stage("serialize", stage_serialize_ms);
+    tracer.set_thinking_request(client_effort, upstream_thinking);
 
     if is_stream {
         // 流式响应：与 /v1/messages 相同的实时流。message_start 先用本地估算的

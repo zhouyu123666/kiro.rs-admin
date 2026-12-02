@@ -14,6 +14,12 @@ export interface CredentialStatusItem {
   rpmLimit?: number
   /** 当前滑动窗口内已用请求条数 */
   rpmCurrent?: number
+  /** 均衡负载（SWRR）负载因子，默认 10，越大分到的请求越多 */
+  loadFactor?: number
+  /** 凭据加入时间（RFC3339），旧数据可能为空 */
+  createdAt?: string | null
+  /** 当前在途请求数 */
+  inFlight?: number
   disabled: boolean
   failureCount: number
   /** 累计失败次数（所有失败类型，只增不减，仅手动重置归零） */
@@ -138,6 +144,8 @@ export interface AddCredentialRequest {
   priority?: number
   /** 每分钟请求数上限（默认 10；0 表示不限速） */
   rpmLimit?: number
+  /** 均衡负载的负载因子（默认 10） */
+  loadFactor?: number
   authRegion?: string
   apiRegion?: string
   machineId?: string
@@ -171,6 +179,8 @@ export interface UpdateCredentialRequest {
   sourceChannel?: string
   /** 每分钟请求数上限（undefined 表示不修改，0 表示不限速） */
   rpmLimit?: number
+  /** 均衡负载的负载因子（undefined 表示不修改） */
+  loadFactor?: number
 }
 
 // 更新 refreshToken 请求
@@ -247,6 +257,40 @@ export interface ProxyCheckAllResponse {
   healthy: number
   unhealthy: number
   autoDisabled: number
+  /** 探测后执行的凭据代理轮换结果 */
+  rotation?: ProxyRotationResponse
+}
+
+// 凭据代理轮换结果
+export interface ProxyRotationResponse {
+  /** 从不可用代理换到其它可用代理的凭据数 */
+  rotated: number
+  /** 无可用代理、回退直连的凭据数 */
+  switchedToDirect: number
+  /** 代理恢复后从自动直连改回代理的凭据数 */
+  restoredToProxy: number
+  /** 代理不可用但无处可换的凭据数 */
+  unresolved: number
+}
+
+// 代理故障转移配置
+export interface ProxyFailoverConfig {
+  autoRotateEnabled: boolean
+  directFallbackEnabled: boolean
+}
+
+// 历史日志封号排查
+export interface AuditSuspendedRequest {
+  onlyDisabled?: boolean
+  credentialIds?: number[]
+}
+
+export interface AuditSuspendedResponse {
+  scannedCount: number
+  bannedCount: number
+  updatedCount: number
+  updatedIds: number[]
+  bannedIds: number[]
 }
 
 // 轮询批量分配请求
@@ -401,10 +445,20 @@ export interface ClientKeyItem {
   createdAt: string
   lastUsedAt?: string
   totalCalls: number
+  /** 有效调用次数（成功结算的请求数） */
+  totalSuccessfulCalls: number
+  /** 限额口径：credits=按累计积分，calls=按有效调用次数 */
+  billingMode: BillingMode
+  /** 有效调用次数上限（calls 模式生效；undefined 表示不限） */
+  maxCalls?: number
   totalInputTokens: number
   totalOutputTokens: number
   totalCacheCreationTokens: number
   totalCacheReadTokens: number
+  /** 累计积分 */
+  totalCredits: number
+  /** 积分上限（credits 模式生效；undefined 表示不限） */
+  maxCredits?: number
   /** 绑定的账号分组（未绑定时为 undefined） */
   group?: string
   /** 是否系统密钥（config.json apiKey 导入，不可删除 / 不可轮换） */
@@ -416,10 +470,15 @@ export interface ClientKeysResponse {
   keys: ClientKeyItem[]
 }
 
+export type BillingMode = 'credits' | 'calls'
+
 export interface CreateClientKeyRequest {
   name: string
   description?: string
   group?: string
+  billingMode?: BillingMode
+  maxCredits?: number
+  maxCalls?: number
 }
 
 /** 创建响应：明文 Key 仅在此处返回一次 */
@@ -434,6 +493,9 @@ export interface UpdateClientKeyRequest {
   name?: string
   description?: string
   group?: string
+  /** 与 maxCalls 一起整体替换；设置 maxCalls 时必须同时提供 */
+  billingMode?: BillingMode
+  maxCalls?: number
 }
 
 // ============ 用量统计 ============
@@ -493,8 +555,37 @@ export interface CredentialDistribution {
   calls: number
   inputTokens: number
   outputTokens: number
+  cacheCreationTokens?: number
+  cacheReadTokens?: number
+  /** cacheRead / (input + cacheCreation + cacheRead)，0..1 */
+  cacheHitRate?: number
+  credits?: number
   errors: number
 }
+
+/** 按入口 Key 的用量分布 */
+export interface KeyDistribution {
+  keyId: number
+  name: string
+  calls: number
+  inputTokens: number
+  outputTokens: number
+  cacheCreationTokens: number
+  cacheReadTokens: number
+  /** cacheRead / (input + cacheCreation + cacheRead)，0..1 */
+  cacheHitRate: number
+  errors: number
+  credits: number
+}
+
+/** 凭据活跃度：今日已完成请求数 + 最近 60 秒已完成请求数 */
+export interface CredentialActivity {
+  todayCalls: number
+  rpm: number
+}
+
+/** 键为凭据 id（JSON 对象键为字符串） */
+export type CredentialActivityMap = Record<string, CredentialActivity>
 
 // ============ 请求链路追踪 ============
 
@@ -506,7 +597,7 @@ export interface TraceAttempt {
   endpoint: string
   /** 上游 HTTP 状态码；null = 网络层失败 */
   httpStatus: number | null
-  /** success / quota_exhausted / account_throttled / account_suspended / auth_failed / transient / network_error / bad_request / unknown */
+  /** success / quota_exhausted / account_throttled / local_rate_limited / account_suspended / auth_failed / transient / network_error / bad_request / unknown */
   outcome: string
   /** 上游错误体片段（已截断） */
   errorSnippet: string | null
@@ -559,6 +650,25 @@ export interface TraceRecord {
   /** 各处理阶段耗时（按发生顺序）；空表示未打点（老库/未启用） */
   stages?: TraceStage[]
   attempts: TraceAttempt[]
+  /** 会话 ID（会话粘性的键） */
+  sessionId?: string | null
+  /** 会话粘性结果：hit / miss_first / miss_unavailable / off */
+  stickyOutcome?: string | null
+  /** 粘性未命中时原绑定的凭据 */
+  previousCredentialId?: number | null
+  /** 用量来源：simulated = 本地缓存计量估算；none = 无用量 */
+  usageSource?: string | null
+  clientIp?: string | null
+  /** 客户端请求的思考配置 */
+  clientEffort?: string | null
+  /** 实际下发给上游的思考控制 */
+  upstreamEffort?: string | null
+  /** 上游返回的思考形式：native / redacted / tag / suppressed / none */
+  returnedThinkingMode?: string | null
+  returnedThinkingChars?: number | null
+  /** 思考三段核对结果：match / downgraded / mismatch */
+  thinkingMatch?: string | null
+  stopReason?: string | null
 }
 
 /** 链路查询参数 */
@@ -574,6 +684,12 @@ export interface TraceQuery {
   /** 按账号分组名筛选（只返回 final_credential_id 属于该分组的 trace） */
   group?: string
   onlyFailed?: boolean
+  sessionId?: string
+  clientIp?: string
+  /** 仅思考异常（thinkingMatch = mismatch / downgraded） */
+  onlyThinkingAnomaly?: boolean
+  /** 仅上游拒答（stopReason = refusal） */
+  onlyRefusal?: boolean
   limit?: number
   offset?: number
 }
@@ -600,6 +716,10 @@ export interface GroupItem {
   name: string
   description?: string
   createdAt: string
+  /** 分组级负载均衡模式覆盖（undefined = 继承全局） */
+  loadBalancingMode?: 'priority' | 'balanced' | 'least_conn'
+  /** 分组级优先级反转覆盖（undefined = 继承全局） */
+  invertPriority?: boolean
   /** 引用计数：有多少个凭据带这个分组 */
   credentialCount: number
   /** 引用计数：有多少把客户端 Key 绑定这个分组 */
@@ -640,4 +760,10 @@ export interface UpdateGroupRequest {
   newName?: string
   /** 新备注；空字符串清除；undefined 保留原值 */
   description?: string
+  loadBalancingMode?: 'priority' | 'balanced' | 'least_conn'
+  /** true 时清除模式覆盖，恢复继承全局 */
+  resetLoadBalancingMode?: boolean
+  invertPriority?: boolean
+  /** true 时清除反转覆盖，恢复继承全局 */
+  resetInvertPriority?: boolean
 }

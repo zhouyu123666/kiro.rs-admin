@@ -21,6 +21,30 @@ use subtle::ConstantTimeEq;
 /// 客户端 Key 前缀（区分上游 `ksk_`）
 pub const CLIENT_KEY_PREFIX: &str = "csk_";
 
+/// Key 的额度计费方式
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BillingMode {
+    /// 按累计积分（credits）限额
+    #[default]
+    Credits,
+    /// 按有效调用次数（成功结算的请求数）限额
+    Calls,
+}
+
+/// 鉴权结果：区分命中、超额和未命中，供中间件返回不同 HTTP 状态
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyAuth {
+    /// 命中且未超额
+    Ok(u64),
+    /// 命中但已达积分上限
+    OverLimit { id: u64, used: f64, limit: f64 },
+    /// 命中但已达有效调用次数上限
+    CallsOverLimit { id: u64, used: u64, limit: u64 },
+    /// 未匹配到启用的 Key
+    NotFound,
+}
+
 /// 单条客户端 Key
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,6 +62,14 @@ pub struct ClientKey {
     pub last_used_at: Option<String>,
     #[serde(default)]
     pub total_calls: u64,
+    /// 有效调用次数：成功结算的请求数（失败、被拒的请求不计）
+    #[serde(default)]
+    pub total_successful_calls: u64,
+    #[serde(default)]
+    pub billing_mode: BillingMode,
+    /// 有效调用次数上限（billingMode = calls 时生效），None 表示不限制
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_calls: Option<u64>,
     #[serde(default)]
     pub total_input_tokens: u64,
     #[serde(default)]
@@ -49,6 +81,10 @@ pub struct ClientKey {
     /// 累计 credit 计费量（meteringEvent.usage 累加）
     #[serde(default)]
     pub total_credits: f64,
+    /// 累计积分上限（billingMode = credits 时生效），None 表示不限制。
+    /// 达到上限后鉴权层返回 429；「重置统计」清零后可重新计费。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_credits: Option<f64>,
     /// 绑定的账号分组名（可选）
     ///
     /// 设置后，用该 Key 发起的请求只会调度到 groups 包含此分组名的上游账号（严格隔离）。
@@ -188,11 +224,15 @@ impl ClientKeyManager {
             created_at: Utc::now().to_rfc3339(),
             last_used_at: None,
             total_calls: 0,
+            total_successful_calls: 0,
+            billing_mode: BillingMode::default(),
+            max_calls: None,
             total_input_tokens: 0,
             total_output_tokens: 0,
             total_cache_creation_tokens: 0,
             total_cache_read_tokens: 0,
             total_credits: 0.0,
+            max_credits: None,
             group: group.filter(|g| !g.trim().is_empty()),
             is_system: false,
         };
@@ -261,11 +301,15 @@ impl ClientKeyManager {
                     created_at: Utc::now().to_rfc3339(),
                     last_used_at: None,
                     total_calls: 0,
+                    total_successful_calls: 0,
+                    billing_mode: BillingMode::default(),
+                    max_calls: None,
                     total_input_tokens: 0,
                     total_output_tokens: 0,
                     total_cache_creation_tokens: 0,
                     total_cache_read_tokens: 0,
                     total_credits: 0.0,
+                    max_credits: None,
                     group: None,
                     is_system: true,
                 };
@@ -316,12 +360,17 @@ impl ClientKeyManager {
         name: Option<String>,
         description: Option<Option<String>>,
         group: Option<Option<String>>,
+        billing: Option<(BillingMode, Option<u64>)>,
     ) -> bool {
         let mut inner = self.inner.write();
         let updated = match inner.entries.get_mut(&id) {
             Some(e) => {
                 if let Some(n) = name {
                     e.name = n;
+                }
+                if let Some((mode, max_calls)) = billing {
+                    e.billing_mode = mode;
+                    e.max_calls = max_calls;
                 }
                 if let Some(d) = description {
                     e.description = d;
@@ -441,6 +490,7 @@ impl ClientKeyManager {
         let updated = match inner.entries.get_mut(&id) {
             Some(e) => {
                 e.total_calls = 0;
+                e.total_successful_calls = 0;
                 e.total_input_tokens = 0;
                 e.total_output_tokens = 0;
                 e.total_cache_creation_tokens = 0;
@@ -460,9 +510,18 @@ impl ClientKeyManager {
     ///
     /// 用 `ConstantTimeEq` 对所有 active Key 做常量时间比对，防止时序攻击；
     /// 之前的 HashMap 直接 lookup 仅作快速短路（命中后还会再做一次常量时间比较）。
+    #[cfg(test)]
     pub fn verify_and_touch(&self, presented: &str) -> Option<u64> {
+        match self.verify_and_touch_ex(presented) {
+            KeyAuth::Ok(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// 校验 Key 并按计费方式检查额度；命中且未超额才累加调用次数。
+    pub fn verify_and_touch_ex(&self, presented: &str) -> KeyAuth {
         if !presented.starts_with(CLIENT_KEY_PREFIX) {
-            return None;
+            return KeyAuth::NotFound;
         }
         let mut inner = self.inner.write();
         // 第一遍：扫描所有 entry 做常量时间比较，避免 HashMap 短路泄露
@@ -476,13 +535,57 @@ impl ClientKeyManager {
                 // 不 break，继续完整扫描以保持常量时间
             }
         }
-        let id = hit_id?;
+        let Some(id) = hit_id else {
+            return KeyAuth::NotFound;
+        };
         if let Some(entry) = inner.entries.get_mut(&id) {
+            match entry.billing_mode {
+                BillingMode::Credits => {
+                    if let Some(limit) = entry.max_credits.filter(|l| entry.total_credits >= *l) {
+                        return KeyAuth::OverLimit {
+                            id,
+                            used: entry.total_credits,
+                            limit,
+                        };
+                    }
+                }
+                BillingMode::Calls => {
+                    if let Some(limit) = entry
+                        .max_calls
+                        .filter(|l| entry.total_successful_calls >= *l)
+                    {
+                        return KeyAuth::CallsOverLimit {
+                            id,
+                            used: entry.total_successful_calls,
+                            limit,
+                        };
+                    }
+                }
+            }
             entry.total_calls += 1;
             entry.last_used_at = Some(Utc::now().to_rfc3339());
         }
         // 不在每次请求都落盘（高频写入），由 record_usage / 定期 flush 持久化
-        Some(id)
+        KeyAuth::Ok(id)
+    }
+
+    /// 设置或清除积分上限；负数或非有限值视为非法。Key 不存在或非法返回 false。
+    pub fn set_max_credits(&self, id: u64, max_credits: Option<f64>) -> bool {
+        if max_credits.is_some_and(|v| !v.is_finite() || v < 0.0) {
+            return false;
+        }
+        let mut inner = self.inner.write();
+        let updated = match inner.entries.get_mut(&id) {
+            Some(e) => {
+                e.max_credits = max_credits;
+                true
+            }
+            None => false,
+        };
+        if updated {
+            self.save_locked(&inner);
+        }
+        updated
     }
 
     /// 在请求结束时累计 Token 用量并落盘
@@ -497,6 +600,7 @@ impl ClientKeyManager {
     ) {
         let mut inner = self.inner.write();
         if let Some(entry) = inner.entries.get_mut(&id) {
+            entry.total_successful_calls = entry.total_successful_calls.saturating_add(1);
             entry.total_input_tokens += input_tokens;
             entry.total_output_tokens += output_tokens;
             entry.total_cache_creation_tokens += cache_creation_tokens;
@@ -562,6 +666,54 @@ pub type SharedClientKeyManager = Arc<ClientKeyManager>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_credits_blocks_when_exceeded() {
+        let mgr = ClientKeyManager::new();
+        let entry = mgr.create("t".to_string(), None, None);
+        assert!(mgr.set_max_credits(entry.id, Some(2.0)));
+        assert_eq!(mgr.verify_and_touch_ex(&entry.key), KeyAuth::Ok(entry.id));
+        mgr.record_usage(entry.id, 1, 1, 0, 0, 2.5);
+        assert!(matches!(
+            mgr.verify_and_touch_ex(&entry.key),
+            KeyAuth::OverLimit { limit, .. } if limit == 2.0
+        ));
+        // 重置统计后恢复
+        assert!(mgr.reset_stats(entry.id));
+        assert_eq!(mgr.verify_and_touch_ex(&entry.key), KeyAuth::Ok(entry.id));
+        assert!(!mgr.set_max_credits(entry.id, Some(-1.0)));
+        assert!(!mgr.set_max_credits(entry.id, Some(f64::NAN)));
+    }
+
+    #[test]
+    fn max_calls_counts_only_successful_calls() {
+        let mgr = ClientKeyManager::new();
+        let entry = mgr.create("t".to_string(), None, None);
+        assert!(mgr.update_meta(entry.id, None, None, None, Some((BillingMode::Calls, Some(2)))));
+        // 鉴权命中不算有效调用
+        for _ in 0..3 {
+            assert_eq!(mgr.verify_and_touch_ex(&entry.key), KeyAuth::Ok(entry.id));
+        }
+        mgr.record_usage(entry.id, 1, 1, 0, 0, 0.0);
+        mgr.record_usage(entry.id, 1, 1, 0, 0, 0.0);
+        assert_eq!(
+            mgr.verify_and_touch_ex(&entry.key),
+            KeyAuth::CallsOverLimit { id: entry.id, used: 2, limit: 2 }
+        );
+        // 积分模式下 max_calls 不生效
+        assert!(mgr.update_meta(entry.id, None, None, None, Some((BillingMode::Credits, None))));
+        assert_eq!(mgr.verify_and_touch_ex(&entry.key), KeyAuth::Ok(entry.id));
+    }
+
+    #[test]
+    fn legacy_key_defaults_to_credit_billing() {
+        let json = r#"{"id":1,"key":"csk_x","name":"n","createdAt":"2026-01-01T00:00:00Z"}"#;
+        let k: ClientKey = serde_json::from_str(json).unwrap();
+        assert_eq!(k.billing_mode, BillingMode::Credits);
+        assert_eq!(k.max_calls, None);
+        assert_eq!(k.max_credits, None);
+        assert_eq!(k.total_successful_calls, 0);
+    }
 
     #[test]
     fn create_and_verify() {
