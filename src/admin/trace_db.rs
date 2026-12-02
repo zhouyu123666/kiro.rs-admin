@@ -155,6 +155,14 @@ pub struct TraceRecord {
     /// token / cache 三项的来源，见 [`usage_source`]
     #[serde(default)]
     pub usage_source: Option<String>,
+    /// 请求侧本地估算的 prompt 总量（cl100k × 统一系数 1.10）。
+    /// 与 `input_tokens + cache_creation_tokens + cache_read_tokens` 对比可得估算误差。
+    /// None = 老记录 / 没有做估算（错误早退）。
+    #[serde(default)]
+    pub input_estimate_uniform: Option<u64>,
+    /// 请求侧本地估算的 prompt 总量（cl100k × 按模型系数），流式 message_start 用它。
+    #[serde(default)]
+    pub input_estimate_by_model: Option<u64>,
     /// 客户端 IP（转发头优先，回落到 TCP 对端）
     #[serde(default)]
     pub client_ip: Option<String>,
@@ -367,7 +375,7 @@ impl TraceStore {
         // (列名, 定义) —— 与 SCHEMA 中新增列保持一致
         // 注意 key_source 不带 NOT NULL：老库已有行需先以 NULL 添加再回填（SQLite ALTER ADD COLUMN
         // NOT NULL 不带常量 DEFAULT 时无法对已有行赋值）。新插入永远写入合法值。
-        let columns: [(&str, &str); 19] = [
+        let columns: [(&str, &str); 21] = [
             ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
             ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
             ("cache_creation_tokens", "INTEGER NOT NULL DEFAULT 0"),
@@ -387,6 +395,8 @@ impl TraceStore {
             ("returned_thinking_chars", "INTEGER"),
             ("thinking_match", "TEXT"),
             ("stop_reason", "TEXT"),
+            ("input_estimate_uniform", "INTEGER"),
+            ("input_estimate_by_model", "INTEGER"),
         ];
         let key_source_added = !existing.contains("key_source");
         for (name, def) in columns {
@@ -458,9 +468,9 @@ impl TraceStore {
                  credits, first_token_ms, stages, \
                  session_id, sticky_outcome, previous_credential_id, usage_source, client_ip, \
                  client_effort, upstream_effort, returned_thinking_mode, returned_thinking_chars, \
-                 thinking_match, stop_reason) \
+                 thinking_match, stop_reason, input_estimate_uniform, input_estimate_by_model) \
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,\
-                 ?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32)",
+                 ?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34)",
                 rusqlite::params![
                     rec.trace_id,
                     rec.ts,
@@ -499,6 +509,8 @@ impl TraceStore {
                     rec.returned_thinking_chars.map(|v| v as i64),
                     rec.thinking_match,
                     rec.stop_reason,
+                    rec.input_estimate_uniform.map(|v| v as i64),
+                    rec.input_estimate_by_model.map(|v| v as i64),
                 ],
             )?;
             // 用「发射顺序下标」作为 attempt 主键分量，而非 provider 的重试轮次计数：
@@ -652,7 +664,7 @@ impl TraceStore {
              input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, credits, first_token_ms, stages, \
              session_id, sticky_outcome, previous_credential_id, usage_source, client_ip, \
              client_effort, upstream_effort, returned_thinking_mode, returned_thinking_chars, \
-             thinking_match, stop_reason \
+             thinking_match, stop_reason, input_estimate_uniform, input_estimate_by_model \
              FROM traces {} ORDER BY ts_epoch DESC LIMIT {} OFFSET {}",
             where_sql, limit, q.offset
         );
@@ -695,6 +707,8 @@ impl TraceStore {
                 returned_thinking_chars: row.get::<_, Option<i64>>(28)?.map(|v| v as u64),
                 thinking_match: row.get(29)?,
                 stop_reason: row.get(30)?,
+                input_estimate_uniform: row.get::<_, Option<i64>>(31)?.map(|v| v as u64),
+                input_estimate_by_model: row.get::<_, Option<i64>>(32)?.map(|v| v as u64),
                 attempts: Vec::new(),
             })
         })?;
@@ -942,7 +956,9 @@ CREATE TABLE IF NOT EXISTS traces (
     returned_thinking_mode TEXT,
     returned_thinking_chars INTEGER,
     thinking_match    TEXT,
-    stop_reason       TEXT
+    stop_reason       TEXT,
+    input_estimate_uniform INTEGER,
+    input_estimate_by_model INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_traces_ts ON traces(ts_epoch DESC);
 CREATE INDEX IF NOT EXISTS idx_traces_status ON traces(final_status);
@@ -1055,6 +1071,8 @@ mod tests {
             } else {
                 None
             },
+            input_estimate_uniform: Some(66_000),
+            input_estimate_by_model: Some(102_600),
         }
     }
 
@@ -1324,6 +1342,8 @@ mod tests {
         let a = all.iter().find(|r| r.trace_id == "a").unwrap();
         assert_eq!(a.session_id.as_deref(), Some("sess-a"));
         assert_eq!(a.usage_source.as_deref(), Some(usage_source::SIMULATED));
+        assert_eq!(a.input_estimate_uniform, Some(66_000));
+        assert_eq!(a.input_estimate_by_model, Some(102_600));
         assert_eq!(a.returned_thinking_chars, Some(120));
         let b = all.iter().find(|r| r.trace_id == "b").unwrap();
         assert_eq!(b.previous_credential_id, Some(1));
@@ -1374,9 +1394,51 @@ mod tests {
             .unwrap()
             .map(|c| c.unwrap())
             .collect();
-        for name in ["session_id", "client_ip", "thinking_match", "stop_reason", "usage_source"] {
+        for name in [
+            "session_id",
+            "client_ip",
+            "thinking_match",
+            "stop_reason",
+            "usage_source",
+            "input_estimate_uniform",
+            "input_estimate_by_model",
+        ] {
             assert!(cols.iter().any(|c| c == name), "缺列 {name}");
         }
+    }
+
+    /// 迁移补出来的估算列在老记录上是 NULL，读出来必须是 None 而不是 0，
+    /// 否则统计误差时会把老记录当成「估算为 0」。
+    #[test]
+    fn legacy_rows_read_input_estimates_as_none() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE traces (trace_id TEXT PRIMARY KEY, ts TEXT NOT NULL, ts_epoch INTEGER NOT NULL, \
+             key_id INTEGER NOT NULL, model TEXT NOT NULL, is_stream INTEGER NOT NULL, \
+             final_status TEXT NOT NULL, final_credential_id INTEGER NOT NULL, error_type TEXT, \
+             error_message TEXT, total_attempts INTEGER NOT NULL, duration_ms INTEGER NOT NULL, \
+             interrupted_after_bytes INTEGER);
+             CREATE TABLE trace_attempts (trace_id TEXT NOT NULL, attempt INTEGER NOT NULL, \
+             credential_id INTEGER NOT NULL, endpoint TEXT NOT NULL, http_status INTEGER, \
+             outcome TEXT NOT NULL, error_snippet TEXT, duration_ms INTEGER NOT NULL);
+             INSERT INTO traces (trace_id, ts, ts_epoch, key_id, model, is_stream, final_status, \
+             final_credential_id, total_attempts, duration_ms) \
+             VALUES ('legacy','2020',1,1,'m',1,'success',1,1,1);",
+        )
+        .unwrap();
+        TraceStore::migrate(&conn).unwrap();
+
+        let (records, _) = TraceStore::query_inner(
+            &conn,
+            &TraceQuery {
+                limit: 50,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].input_estimate_uniform, None);
+        assert_eq!(records[0].input_estimate_by_model, None);
     }
 
     #[test]

@@ -166,6 +166,10 @@ pub(crate) struct TraceUsage {
     pub credits: f64,
     /// 用量来源（usage_source::*）；None 表示无用量（错误早退）
     pub source: Option<&'static str>,
+    /// 请求侧本地估算的 prompt 总量（统一系数口径）；None 表示没有做估算
+    pub input_estimate_uniform: Option<u64>,
+    /// 请求侧本地估算的 prompt 总量（按模型系数口径）
+    pub input_estimate_by_model: Option<u64>,
 }
 
 /// 由本地缓存计量结果推断用量来源。上游不下发 token 用量，所以只有估算和无两种。
@@ -337,6 +341,8 @@ impl RequestTracer {
             sticky_outcome: route.as_ref().map(|r| r.sticky_outcome.to_string()),
             previous_credential_id: route.as_ref().and_then(|r| r.previous_credential_id),
             usage_source: usage.source.map(str::to_string),
+            input_estimate_uniform: usage.input_estimate_uniform,
+            input_estimate_by_model: usage.input_estimate_by_model,
             client_ip: self.client_ip.clone(),
             client_effort,
             upstream_effort,
@@ -571,7 +577,10 @@ fn resolve_usage_input_tokens(
 }
 
 struct RequestMetering {
+    /// 本地估算的 prompt 总量（统一系数）：contextUsage 不可用时的回退值
     input_tokens: i32,
+    /// 本地估算的 prompt 总量（按模型系数）：只用于流式 message_start 和请求日志
+    input_tokens_by_model: i32,
     cache_usage: super::cache_metering::CacheUsage,
     cache_meter: Option<super::cache_metering::SharedCacheMeter>,
 }
@@ -1120,21 +1129,24 @@ pub async fn post_messages(
         let cache_meter = state.cache_meter.clone();
         // payload 移入闭包（此处之后不再需要 payload 本体，request_body 已序列化）
         move |credential_id: u64| -> RequestMetering {
-            let total_input_tokens = token::count_all_tokens(
+            let estimate = token::estimate_input_tokens(
                 &payload.model,
                 payload.system.as_deref(),
                 &payload.messages,
                 payload.tools.as_deref(),
-            ) as i32;
+            );
+            let total_input_tokens = estimate.uniform as i32;
             let mut cache_usage = cache_meter
                 .as_ref()
                 .map(|cache| {
                     super::cache_metering::compute_cache_usage(cache, &payload, credential_id)
                 })
                 .unwrap_or_default();
+            // 缓存拆分的分母仍按统一系数对齐，换模型系数不改变拆分比例。
             cache_usage.align_prompt_total_estimate(total_input_tokens);
             RequestMetering {
                 input_tokens: total_input_tokens,
+                input_tokens_by_model: estimate.by_model as i32,
                 cache_usage,
                 cache_meter,
             }
@@ -1245,6 +1257,7 @@ async fn handle_stream_request(
         tool_name_map,
         known_tool_names,
     );
+    ctx.message_start_input_tokens = metering.input_tokens_by_model;
     ctx.cache_usage = metering.cache_usage;
     ctx.cache_meter = metering.cache_meter;
 
@@ -1518,6 +1531,8 @@ fn stream_trace_usage(ctx: &StreamContext) -> TraceUsage {
             0.0
         },
         source: Some(usage_source_of(&ctx.cache_usage)),
+        input_estimate_uniform: Some(ctx.input_tokens.max(0) as u64),
+        input_estimate_by_model: Some(ctx.message_start_input_tokens.max(0) as u64),
     }
 }
 
@@ -1885,6 +1900,8 @@ async fn handle_non_stream_request(
                     0.0
                 },
                 source: Some(usage_source_of(&metering.cache_usage)),
+                input_estimate_uniform: Some(input_tokens.max(0) as u64),
+                input_estimate_by_model: Some(metering.input_tokens_by_model.max(0) as u64),
             },
         );
         return (
@@ -1942,6 +1959,7 @@ async fn handle_non_stream_request(
     // decode=读响应体 + 解析事件流的耗时（非流式路径）
     tracer.mark_stage("decode", stage_decode_start.elapsed());
     let source = usage_source_of(&metering.cache_usage);
+    let input_tokens_by_model = metering.input_tokens_by_model;
     metering.commit_cache();
     hook.record(
         credential_id,
@@ -1968,6 +1986,8 @@ async fn handle_non_stream_request(
                 0.0
             },
             source: Some(source),
+            input_estimate_uniform: Some(input_tokens.max(0) as u64),
+            input_estimate_by_model: Some(input_tokens_by_model.max(0) as u64),
         },
     );
     (StatusCode::OK, Json(response_body)).into_response()
@@ -2156,8 +2176,8 @@ pub async fn count_tokens(
 /// POST /cc/v1/messages
 ///
 /// Claude Code 兼容端点。流式响应与 /v1/messages 一样边收边发：
-/// message_start 中的 input_tokens 是本地估算值，最终 message_delta.usage
-/// 携带上游精确用量。
+/// message_start 的 usage 以本地估算的总量做缓存拆分，最终 message_delta.usage
+/// 以上游精确总量做同样的拆分。
 pub async fn post_messages_cc(
     State(state): State<AppState>,
     Extension(key_ctx): Extension<KeyContext>,
@@ -2329,21 +2349,24 @@ pub async fn post_messages_cc(
     let compute_metering = {
         let cache_meter = state.cache_meter.clone();
         move |credential_id: u64| -> RequestMetering {
-            let total_input_tokens = token::count_all_tokens(
+            let estimate = token::estimate_input_tokens(
                 &payload.model,
                 payload.system.as_deref(),
                 &payload.messages,
                 payload.tools.as_deref(),
-            ) as i32;
+            );
+            let total_input_tokens = estimate.uniform as i32;
             let mut cache_usage = cache_meter
                 .as_ref()
                 .map(|cache| {
                     super::cache_metering::compute_cache_usage(cache, &payload, credential_id)
                 })
                 .unwrap_or_default();
+            // 缓存拆分的分母仍按统一系数对齐，换模型系数不改变拆分比例。
             cache_usage.align_prompt_total_estimate(total_input_tokens);
             RequestMetering {
                 input_tokens: total_input_tokens,
+                input_tokens_by_model: estimate.by_model as i32,
                 cache_usage,
                 cache_meter,
             }
@@ -2364,8 +2387,8 @@ pub async fn post_messages_cc(
     tracer.set_thinking_request(client_effort, upstream_thinking);
 
     if is_stream {
-        // 流式响应：与 /v1/messages 相同的实时流。message_start 先用本地估算的
-        // input_tokens，最终 message_delta 携带上游精确用量（上游 v0.9.2 同款取舍）。
+        // 流式响应：与 /v1/messages 相同的实时流。message_start 的 usage 先按本地估算
+        // 的总量拆分，最终 message_delta 按上游精确总量拆分。
         handle_stream_request(
             provider,
             &request_body,

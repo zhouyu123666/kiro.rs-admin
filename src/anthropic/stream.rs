@@ -1523,8 +1523,12 @@ pub struct StreamContext {
     pub model: String,
     /// 消息 ID
     pub message_id: String,
-    /// 输入 tokens（估算值）
+    /// 整个 prompt 的输入 tokens（请求侧本地估算，统一系数口径，含被缓存覆盖的部分）。
+    /// contextUsage 不可用时，最终用量回退到它。
     pub input_tokens: i32,
+    /// `message_start` 上报的 prompt 总量（按模型系数的本地估算）。
+    /// 只影响 `message_start`，不参与最终用量。默认与 `input_tokens` 相同。
+    pub message_start_input_tokens: i32,
     /// Kiro 上下文占用百分比，是最终输入计费的首要依据。
     pub context_usage_percentage: Option<f64>,
     /// 输出 tokens 累计
@@ -1672,6 +1676,7 @@ impl StreamContext {
             model: model.into(),
             message_id: format!("msg_{}", Uuid::new_v4().to_string().replace('-', "")),
             input_tokens,
+            message_start_input_tokens: input_tokens,
             context_usage_percentage: None,
             output_tokens: 0,
             output_text: String::new(),
@@ -1725,7 +1730,18 @@ impl StreamContext {
     }
 
     /// 生成 message_start 事件
+    ///
+    /// 此时上游的 contextUsage 还没到，总量只能用请求侧的本地估算（按模型系数）；
+    /// 缓存拆分与收尾的 `message_delta.usage` 走同一个 `resolve_against_total`，
+    /// 所以两处的 input / cache_creation / cache_read 占比一致，差别只剩总量的
+    /// 估算误差。
+    ///
+    /// 上游没有下发 contextUsage 时，收尾回退到统一系数的估算值。两个估算口径
+    /// 相同的模型（未标定系数的模型）两处数字完全相同，其余模型相差一个系数比。
     pub fn create_message_start_event(&self) -> serde_json::Value {
+        let usage = self
+            .cache_usage
+            .resolve_against_total(self.message_start_input_tokens);
         json!({
             "type": "message_start",
             "message": {
@@ -1737,10 +1753,14 @@ impl StreamContext {
                 "stop_reason": null,
                 "stop_sequence": null,
                 "usage": {
-                    "input_tokens": self.input_tokens,
+                    "input_tokens": usage.input,
                     "output_tokens": 1,
-                    "cache_creation_input_tokens": 0,
-                    "cache_read_input_tokens": 0
+                    "cache_creation_input_tokens": usage.creation,
+                    "cache_read_input_tokens": usage.read,
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": usage.creation_5m,
+                        "ephemeral_1h_input_tokens": usage.creation_1h
+                    }
                 }
             }
         })
@@ -2958,6 +2978,158 @@ pub fn estimate_tokens(text: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn usage_of<'a>(events: &'a [SseEvent], name: &str) -> &'a serde_json::Value {
+        let event = events
+            .iter()
+            .find(|event| event.event == name)
+            .unwrap_or_else(|| panic!("缺少 {name} 事件"));
+        if name == "message_start" {
+            &event.data["message"]["usage"]
+        } else {
+            &event.data["usage"]
+        }
+    }
+
+    /// 60% 的 prompt 被缓存覆盖，其中一半是读取、一半是新建。
+    fn ctx_with_cache(model: &str, estimated_total: i32) -> StreamContext {
+        let mut ctx = StreamContext::new_with_thinking(
+            model,
+            estimated_total,
+            false,
+            HashMap::new(),
+            std::collections::HashSet::new(),
+        );
+        let mut cache_usage = crate::anthropic::cache_metering::CacheUsage::default();
+        cache_usage.cache_read = 300;
+        cache_usage.cache_covered_est = 600;
+        cache_usage.prompt_total_est = 1_000;
+        ctx.cache_usage = cache_usage;
+        ctx
+    }
+
+    const USAGE_INPUT_FIELDS: [&str; 3] = [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ];
+
+    #[test]
+    fn message_start_without_cache_reports_whole_estimate_as_input() {
+        let mut ctx = StreamContext::new_with_thinking(
+            "claude-sonnet-4-5",
+            1_000,
+            false,
+            HashMap::new(),
+            std::collections::HashSet::new(),
+        );
+        let events = ctx.generate_initial_events();
+        let usage = usage_of(&events, "message_start");
+
+        assert_eq!(usage["input_tokens"], 1_000);
+        assert_eq!(usage["cache_creation_input_tokens"], 0);
+        assert_eq!(usage["cache_read_input_tokens"], 0);
+        assert_eq!(usage["cache_creation"]["ephemeral_5m_input_tokens"], 0);
+        assert_eq!(usage["cache_creation"]["ephemeral_1h_input_tokens"], 0);
+    }
+
+    /// 回归：message_start 曾把整个估算总量报成 input_tokens、缓存字段写死 0，
+    /// 而 message_delta 报的是扣掉缓存之后的 input，两处差出整个缓存前缀。
+    #[test]
+    fn message_start_splits_estimate_by_cache_coverage() {
+        let mut ctx = ctx_with_cache("claude-sonnet-4-5", 1_000);
+        let events = ctx.generate_initial_events();
+        let usage = usage_of(&events, "message_start");
+
+        assert_eq!(usage["input_tokens"], 400);
+        assert_eq!(usage["cache_read_input_tokens"], 300);
+        assert_eq!(usage["cache_creation_input_tokens"], 300);
+        assert_eq!(usage["cache_creation"]["ephemeral_5m_input_tokens"], 300);
+        assert_eq!(usage["cache_creation"]["ephemeral_1h_input_tokens"], 0);
+    }
+
+    /// 上游没有下发 contextUsage 时，收尾总量回退到同一个估算值，两处必须逐项相等。
+    #[test]
+    fn message_start_equals_message_delta_without_context_usage() {
+        let mut ctx = ctx_with_cache("claude-sonnet-4-5", 1_000);
+        let mut events = ctx.generate_initial_events();
+        events.extend(ctx.process_assistant_response("hello"));
+        events.extend(ctx.generate_final_events());
+
+        let start = usage_of(&events, "message_start");
+        let delta = usage_of(&events, "message_delta");
+        for field in USAGE_INPUT_FIELDS {
+            assert_eq!(start[field], delta[field], "{field}");
+        }
+        assert_eq!(start["cache_creation"], delta["cache_creation"]);
+    }
+
+    /// message_start 的总量取按模型系数的估算值；收尾在 contextUsage 缺失时
+    /// 仍回退到统一系数的估算值，不受 message_start 口径影响。
+    #[test]
+    fn message_start_uses_by_model_estimate_and_fallback_keeps_uniform_estimate() {
+        let mut ctx = ctx_with_cache("claude-opus-5-5", 1_000);
+        ctx.message_start_input_tokens = 1_554;
+        let mut events = ctx.generate_initial_events();
+        events.extend(ctx.process_assistant_response("hello"));
+        events.extend(ctx.generate_final_events());
+
+        let total = |usage: &serde_json::Value| -> i64 {
+            USAGE_INPUT_FIELDS
+                .iter()
+                .map(|field| usage[*field].as_i64().unwrap())
+                .sum()
+        };
+        let start = usage_of(&events, "message_start");
+        assert_eq!(total(start), 1_554);
+        // 60% 被缓存覆盖，读取和新建各半：1554 × 0.6 = 932.4 → 932
+        assert_eq!(start["input_tokens"], 622);
+        assert_eq!(start["cache_read_input_tokens"], 466);
+        assert_eq!(start["cache_creation_input_tokens"], 466);
+
+        let delta = usage_of(&events, "message_delta");
+        assert_eq!(total(delta), 1_000);
+        assert_eq!(delta["input_tokens"], 400);
+    }
+
+    /// 上游下发 contextUsage 后，收尾总量换成上游换算值；两处只差总量，拆分比例相同。
+    #[test]
+    fn message_start_and_message_delta_share_split_ratio_with_context_usage() {
+        let mut ctx = ctx_with_cache("claude-sonnet-4-5", 1_000);
+        let mut events = ctx.generate_initial_events();
+        events.extend(ctx.process_assistant_response("hello"));
+        // 200_000 * 3% = 6_000 已占用，扣 4_300 固定开销和输出后约 1_698。
+        events.extend(ctx.process_kiro_event(&Event::ContextUsage(
+            crate::kiro::model::events::ContextUsageEvent {
+                context_usage_percentage: 3.0,
+            },
+        )));
+        events.extend(ctx.generate_final_events());
+
+        let total = |usage: &serde_json::Value| -> i64 {
+            USAGE_INPUT_FIELDS
+                .iter()
+                .map(|field| usage[*field].as_i64().unwrap())
+                .sum()
+        };
+        let start = usage_of(&events, "message_start");
+        let delta = usage_of(&events, "message_delta");
+        let (start_total, delta_total) = (total(start), total(delta));
+
+        assert_eq!(start_total, 1_000);
+        assert!(
+            (1_690..=1_700).contains(&delta_total),
+            "delta_total={delta_total}"
+        );
+        for field in USAGE_INPUT_FIELDS {
+            let start_share = start[field].as_i64().unwrap() as f64 / start_total as f64;
+            let delta_share = delta[field].as_i64().unwrap() as f64 / delta_total as f64;
+            assert!(
+                (start_share - delta_share).abs() < 0.002,
+                "{field}: start={start_share} delta={delta_share}"
+            );
+        }
+    }
 
     #[test]
     fn empty_completion_emits_api_error_instead_of_success() {

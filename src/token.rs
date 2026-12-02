@@ -8,7 +8,9 @@
 //! 固定系统上下文按模型标定（`converter::get_context_overhead_tokens`）；
 //! 模型未标定、或扣减结果低于下限时，同样回退到请求内容计数。
 
-use crate::anthropic::converter::{get_context_overhead_tokens, get_context_window_size};
+use crate::anthropic::converter::{
+    get_context_overhead_tokens, get_context_window_size, normalize_model_id,
+};
 use crate::anthropic::types::{
     CountTokensRequest, CountTokensResponse, Message, SystemMessage, Tool,
 };
@@ -16,6 +18,7 @@ use crate::http_client::{ProxyConfig, build_client};
 use crate::model::config::TlsBackend;
 use std::sync::OnceLock;
 
+/// 统一修正系数：输出估算、缓存 profile，以及输入估算的统一口径都用它。
 const CLAUDE_TOKEN_CORRECTION_FACTOR: f64 = 1.10;
 // contextUsage 扣减结果的可信下限（单条最短消息的 usage envelope）。
 // 低于它说明扣减已触底，改用请求内容计数。
@@ -113,18 +116,74 @@ pub(crate) fn estimate_approx_tokens(text: &str) -> i32 {
     ((lexical as f64 * CLAUDE_TOKEN_CORRECTION_FACTOR).ceil() as i32).max(1)
 }
 
-/// 估算请求的输入 tokens
+/// 请求输入 token 的两个估算口径，都是整个 prompt 的总量（含被缓存覆盖的部分）。
 ///
-/// 优先调用远程 API，失败时回退到本地计算。
+/// 配置了远程 count_tokens API 且调用成功时，两个口径都等于远程返回值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InputTokenEstimate {
+    /// cl100k 计数 × 统一系数 1.10。contextUsage 不可用时的回退值、缓存拆分分母的
+    /// 对齐值、`/count_tokens` 的返回值都用它。
+    pub uniform: u64,
+    /// cl100k 计数 × 按模型组标定的系数（[`input_token_factor`]）。
+    /// 只用于流式 `message_start` 的总量，不参与最终计量。
+    pub by_model: u64,
+}
+
+impl InputTokenEstimate {
+    fn from_raw(raw_total: u64, model: &str) -> Self {
+        let scale = |factor: f64| ((raw_total as f64 * factor) as u64).max(1);
+        Self {
+            uniform: scale(CLAUDE_TOKEN_CORRECTION_FACTOR),
+            by_model: scale(input_token_factor(model)),
+        }
+    }
+}
+
+/// 输入估算的模型修正系数：上游精确输入值 / cl100k 计数。
 ///
-/// 全部按引用收参：本函数在首字关键路径上每轮被调用一次，按值收参会导致每轮把
-/// 整段会话（messages/system/tools）深拷贝一份，随对话轮数线性放大首字延迟。
+/// 标定数据是 `test/overhead_check/results.jsonl`（2026-11-25，25 个模型）的
+/// k40 / k160 场景：同一句英文 cl100k 计 14 token，上游按模型组计 14 / 16 / 24，
+/// 在 40 ~ 4000 句之间线性。样本只有这一句重复的英文，代码、JSON、中文上的比值
+/// 没有测过。
+///
+/// 未列出的模型沿用统一系数。新增模型先实测，不按同代模型推断。
+fn input_token_factor(model: &str) -> f64 {
+    match normalize_model_id(model).as_str() {
+        "claude-sonnet-4.5" | "claude-opus-4.5" | "claude-haiku-4.5" | "claude-sonnet-4.6"
+        | "claude-opus-4.6" => 1.14,
+        "claude-opus-4.7" | "claude-opus-4.8" | "claude-opus-5" | "claude-opus-5.5"
+        | "claude-sonnet-5" | "claude-sonnet-5.5" | "claude-haiku-5.5" | "claude-fable-5.1"
+        | "claude-fable-5.2" | "auto" => 1.71,
+        "gpt-5.6-sol" | "gpt-5.6-luna" | "gpt-5.6-terra" | "grok-4.7" | "kimi-k3" | "glm-5"
+        | "deepseek-3.2" | "minimax-m2.5" | "minimax-m2.1" | "qwen3-coder-next" => 1.00,
+        _ => CLAUDE_TOKEN_CORRECTION_FACTOR,
+    }
+}
+
+/// 估算请求的输入 tokens（统一系数口径）。
+///
+/// 需要按模型系数的口径时用 [`estimate_input_tokens`]，两个口径一次算出。
 pub(crate) fn count_all_tokens(
     model: &str,
     system: Option<&[SystemMessage]>,
     messages: &[Message],
     tools: Option<&[Tool]>,
 ) -> u64 {
+    estimate_input_tokens(model, system, messages, tools).uniform
+}
+
+/// 估算请求的输入 tokens，同时给出统一系数和按模型系数两个口径。
+///
+/// 优先调用远程 API，失败时回退到本地计算。
+///
+/// 全部按引用收参：本函数在首字关键路径上每轮被调用一次，按值收参会导致每轮把
+/// 整段会话（messages/system/tools）深拷贝一份，随对话轮数线性放大首字延迟。
+pub(crate) fn estimate_input_tokens(
+    model: &str,
+    system: Option<&[SystemMessage]>,
+    messages: &[Message],
+    tools: Option<&[Tool]>,
+) -> InputTokenEstimate {
     // 检查是否配置了远程 API
     if let Some(config) = get_config() {
         if let Some(api_url) = &config.api_url {
@@ -138,7 +197,10 @@ pub(crate) fn count_all_tokens(
             match result {
                 Ok(tokens) => {
                     tracing::debug!("远程 count_tokens API 返回: {}", tokens);
-                    return tokens;
+                    return InputTokenEstimate {
+                        uniform: tokens,
+                        by_model: tokens,
+                    };
                 }
                 Err(e) => {
                     tracing::warn!("远程 count_tokens API 调用失败，回退到本地计算: {}", e);
@@ -148,7 +210,7 @@ pub(crate) fn count_all_tokens(
     }
 
     // 本地计算
-    count_all_tokens_local(system, messages, tools)
+    InputTokenEstimate::from_raw(count_raw_input_tokens(system, messages, tools), model)
 }
 
 /// 调用远程 count_tokens API
@@ -199,8 +261,8 @@ async fn call_remote_count_tokens(
     Ok(result.input_tokens as u64)
 }
 
-/// 本地计算请求的输入 tokens
-fn count_all_tokens_local(
+/// 本地计算请求输入的 cl100k 计数（未乘修正系数）
+fn count_raw_input_tokens(
     system: Option<&[SystemMessage]>,
     messages: &[Message],
     tools: Option<&[Tool]>,
@@ -235,7 +297,7 @@ fn count_all_tokens_local(
         }
     }
 
-    ((raw_total as f64 * CLAUDE_TOKEN_CORRECTION_FACTOR) as u64).max(1)
+    raw_total
 }
 
 /// 递归估算 Claude content value，覆盖 tool_use/tool_result/图片/文档。
@@ -555,6 +617,96 @@ mod tests {
                 "mid: model={model} percentage={percentage} actual={actual}"
             );
         }
+    }
+
+    /// `test/overhead_check/probe_overhead.py` 的 k<N> 场景：N 句填充 + tiny。
+    fn filler_prompt(sentences: usize) -> Vec<Message> {
+        let unit = "The quick brown fox jumps over the lazy dog near the river bank.\n";
+        vec![Message {
+            role: "user".to_string(),
+            content: json!(format!(
+                "{}Reply with the single word: ok",
+                unit.repeat(sentences)
+            )),
+        }]
+    }
+
+    #[test]
+    fn input_token_factor_groups_models_by_measured_ratio() {
+        for model in [
+            "claude-sonnet-4-5-20250929",
+            "claude-haiku-4.5",
+            "claude-opus-4-5-20251101",
+            "claude-sonnet-4.6",
+            "claude-opus-4-6",
+        ] {
+            assert_eq!(input_token_factor(model), 1.14, "{model}");
+        }
+        for model in [
+            "claude-opus-4.7",
+            "claude-opus-4-8",
+            "claude-opus-5",
+            "claude-opus-5-5",
+            "claude-sonnet-5",
+            "claude-sonnet-5.5",
+            "claude-haiku-5-5",
+            "claude-fable-5.1",
+            "claude-fable-5-2",
+            "claude-opus-5-5-thinking",
+            "auto",
+        ] {
+            assert_eq!(input_token_factor(model), 1.71, "{model}");
+        }
+        for model in ["gpt-5.6-sol", "grok-4.7", "kimi-k3", "glm-5", "deepseek-3.2"] {
+            assert_eq!(input_token_factor(model), 1.00, "{model}");
+        }
+        // 没有实测过的模型沿用统一系数
+        for model in ["claude-sonnet-4", "some-unknown-model", "glm-6"] {
+            assert_eq!(
+                input_token_factor(model),
+                CLAUDE_TOKEN_CORRECTION_FACTOR,
+                "{model}"
+            );
+        }
+    }
+
+    /// 2026-11-25 真实上游样本（`test/overhead_check/results.jsonl`，输出 1 token）。
+    /// 按模型系数的估算应落在上游精确值的 1.5% 以内；统一系数口径保持原值不变。
+    #[test]
+    fn by_model_estimate_tracks_upstream_samples() {
+        // (模型, k40 精确值, k160 精确值)
+        let samples = [
+            ("claude-opus-5.5", 975, 3_855),
+            ("claude-fable-5.2", 975, 3_855),
+            ("claude-opus-4.7", 974, 3_854),
+            ("claude-haiku-4.5", 654, 2_574),
+            ("claude-opus-4.6", 654, 2_574),
+            ("gpt-5.6-sol", 574, 2_254),
+            ("glm-5", 574, 2_254),
+        ];
+        for (model, k40, k160) in samples {
+            for (sentences, exact, uniform) in [(40, k40, 632), (160, k160, 2_480)] {
+                let estimate =
+                    estimate_input_tokens(model, None, &filler_prompt(sentences), None);
+                assert_eq!(estimate.uniform, uniform, "{model} k{sentences}");
+                let error = (estimate.by_model as f64 - exact as f64).abs() / exact as f64;
+                assert!(
+                    error <= 0.015,
+                    "{model} k{sentences}: by_model={} exact={exact}",
+                    estimate.by_model
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn by_model_estimate_equals_uniform_for_uncalibrated_models() {
+        let estimate = estimate_input_tokens("some-unknown-model", None, &filler_prompt(40), None);
+        assert_eq!(estimate.by_model, estimate.uniform);
+        assert_eq!(
+            count_all_tokens("claude-opus-5.5", None, &filler_prompt(40), None),
+            632
+        );
     }
 
     #[test]
