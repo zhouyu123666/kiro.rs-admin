@@ -22,7 +22,7 @@ use crate::model::config::ToolCompatibilityMode;
 
 use super::types::{ContentBlock, ImageSource, MessagesRequest};
 
-use crate::image_resize::{ResizeConfig, maybe_shrink_image};
+use crate::image_resize::{ResizeConfig, maybe_shrink_image_cached};
 
 /// 规范化 JSON Schema，修复 MCP 工具定义中常见的类型问题
 /// 规范化 JSON Schema，修复工具定义中常见的类型问题
@@ -1401,16 +1401,15 @@ fn extract_kiro_image(
 ) -> Option<String> {
     let format = get_image_format(&source.media_type)?;
     // History dedup: an already-seen image omits its base64 and returns placeholder text
-    if let Some(seen) = dedup.as_deref_mut() {
-        let mut hasher = Sha256::new();
-        hasher.update(source.data.as_bytes());
-        let digest = format!("{:x}", hasher.finalize());
-        if !seen.insert(digest) {
-            return Some("[image omitted: identical to an earlier screenshot]".to_string());
-        }
+    // The same SHA256 digest is reused as the cross-request shrink cache key
+    let digest_bytes: [u8; 32] = Sha256::digest(source.data.as_bytes()).into();
+    if let Some(seen) = dedup.as_deref_mut()
+        && !seen.insert(hex::encode(digest_bytes))
+    {
+        return Some("[image omitted: identical to an earlier screenshot]".to_string());
     }
     let cfg = ResizeConfig::from_env();
-    let processed = maybe_shrink_image(cfg, &format, &source.data);
+    let processed = maybe_shrink_image_cached(cfg, &format, &source.data, digest_bytes);
     images.push(KiroImage::from_base64(
         processed.format,
         processed.data_base64,
