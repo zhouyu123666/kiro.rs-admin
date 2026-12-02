@@ -28,7 +28,7 @@ use crate::token;
 
 use super::converter::{ConversionError, convert_request_with_mode};
 use super::handlers::{UsageRecordHook, map_provider_error};
-use super::stream::{CompletedToolUse, SseEvent};
+use super::stream::{CompletedToolUse, REFUSAL_STOP_REASON, SseEvent, UpstreamRefusal};
 use super::types::{ErrorResponse, Message, MessagesRequest};
 use super::websearch::{self, WebSearchResults};
 use crate::model::config::ToolCompatibilityMode;
@@ -46,8 +46,10 @@ struct RoundOutcome {
     context_usage_percentage: Option<f64>,
     /// Cumulative credits from meteringEvent
     credits: f64,
-    /// stop_reason override (max_tokens / model_context_window_exceeded)
+    /// stop_reason override (max_tokens / model_context_window_exceeded / refusal)
     stop_reason_override: Option<String>,
+    /// Anthropic-format `stop_details` when the upstream refused this round (content filter).
+    refusal_stop_details: Option<Value>,
     /// True if the upstream stream ended due to a read error, so the decoded
     /// content for this round is partial and must not be treated as a success.
     stream_error: bool,
@@ -80,6 +82,29 @@ fn should_search_round(round_idx: usize, tool_uses: &[CompletedToolUse]) -> bool
     only_web_search && round_idx < MAX_WEB_SEARCH_ROUNDS
 }
 
+/// Applies an upstream content-filter refusal to a decoded round and returns its `stop_details`.
+///
+/// A refusal is terminal:
+/// - it wins over the `max_tokens` / `model_context_window_exceeded` overrides, whatever the
+///   event order was;
+/// - every tool_use decoded this round is dropped. Otherwise a refused round that still carried
+///   a (possibly half-written) `web_search` call would be searched and fed back as a normal turn;
+/// - the explanation becomes visible text only when the round produced no text of its own
+///   (same rule as the streaming / non-streaming paths).
+fn finalize_refused_round(
+    refusal: UpstreamRefusal,
+    text: &mut String,
+    tool_uses: &mut Vec<CompletedToolUse>,
+    stop_reason_override: &mut Option<String>,
+) -> Option<Value> {
+    *stop_reason_override = Some(REFUSAL_STOP_REASON.to_string());
+    tool_uses.clear();
+    if text.trim().is_empty() {
+        *text = refusal.explanation;
+    }
+    refusal.stop_details
+}
+
 /// Buffer-decode one round of the upstream streaming response
 async fn decode_round(
     response: reqwest::Response,
@@ -98,6 +123,7 @@ async fn decode_round(
     let mut context_usage_percentage: Option<f64> = None;
     let mut credits = 0.0;
     let mut stop_reason_override: Option<String> = None;
+    let mut refusal: Option<UpstreamRefusal> = None;
     let mut stream_error = false;
 
     while let Some(chunk) = body_stream.next().await {
@@ -148,6 +174,13 @@ async fn decode_round(
                         stop_reason_override = Some("max_tokens".to_string());
                     }
                 }
+                Event::Metadata(metadata) if metadata.is_content_filtered() => {
+                    tracing::warn!(
+                        "web_search loop: upstream refused the round: {}",
+                        metadata.refusal_detail()
+                    );
+                    refusal = Some(UpstreamRefusal::from_metadata(&metadata));
+                }
                 _ => {}
             }
         }
@@ -170,7 +203,16 @@ async fn decode_round(
     }
 
     // 剥离混入文本的字面 <tool_use> XML 泄漏（与非流式同口径）。
-    let text = crate::kiro::model::events::strip_tool_use_xml_leaks(&text);
+    let mut text = crate::kiro::model::events::strip_tool_use_xml_leaks(&text);
+
+    let refusal_stop_details = refusal.and_then(|refusal| {
+        finalize_refused_round(
+            refusal,
+            &mut text,
+            &mut tool_uses,
+            &mut stop_reason_override,
+        )
+    });
 
     RoundOutcome {
         text,
@@ -178,6 +220,7 @@ async fn decode_round(
         context_usage_percentage,
         credits,
         stop_reason_override,
+        refusal_stop_details,
         stream_error,
         // Populated by the caller (run_round), which holds ConversionResult::known_tool_names.
         known_tool_names: std::collections::HashSet::new(),
@@ -313,9 +356,11 @@ fn append_search_round(
             "type": "server_tool_use", "id": srv_id, "name": "web_search",
             "input": {"query": query}
         }));
-        // Contract A: web_search_tool_result has only type + content (no tool_use_id), consistent with generate_websearch_events
+        // Contract A: web_search_tool_result references its server_tool_use via tool_use_id,
+        // consistent with generate_websearch_events (strict clients such as AI SDK require it)
         presentation.push(json!({
             "type": "web_search_tool_result",
+            "tool_use_id": srv_id,
             "content": build_result_block(results)
         }));
     }
@@ -507,6 +552,7 @@ fn build_flush_content(
             let results: &Option<WebSearchResults> = searched.get(idx).unwrap_or(&None);
             content.push(json!({
                 "type": "web_search_tool_result",
+                "tool_use_id": srv_id,
                 "content": build_result_block(results)
             }));
         } else {
@@ -675,6 +721,7 @@ pub(super) async fn run_web_search_loop(
                 &payload.model,
                 content,
                 &stop_reason,
+                round.refusal_stop_details.as_ref(),
                 final_input,
                 output_tokens,
             )
@@ -683,6 +730,7 @@ pub(super) async fn run_web_search_loop(
                 &payload.model,
                 content,
                 &stop_reason,
+                round.refusal_stop_details.as_ref(),
                 final_input,
                 output_tokens,
             )
@@ -714,10 +762,32 @@ pub(crate) fn render_json(
     model: &str,
     content: Vec<Value>,
     stop_reason: &str,
+    stop_details: Option<&Value>,
     input_tokens: i32,
     output_tokens: i32,
 ) -> Response {
-    let body = json!({
+    let body = build_json_body(
+        model,
+        content,
+        stop_reason,
+        stop_details,
+        input_tokens,
+        output_tokens,
+    );
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+/// Builds the non-streaming Anthropic message body. `stop_details` (refusal only) sits at the
+/// top level, next to `stop_reason`.
+fn build_json_body(
+    model: &str,
+    content: Vec<Value>,
+    stop_reason: &str,
+    stop_details: Option<&Value>,
+    input_tokens: i32,
+    output_tokens: i32,
+) -> Value {
+    let mut body = json!({
         "id": format!("msg_{}", Uuid::new_v4().to_string().replace('-', "")),
         "type": "message",
         "role": "assistant",
@@ -732,7 +802,10 @@ pub(crate) fn render_json(
             "cache_read_input_tokens": 0
         }
     });
-    (StatusCode::OK, Json(body)).into_response()
+    if let Some(details) = stop_details {
+        body["stop_details"] = details.clone();
+    }
+    body
 }
 
 /// SSE response (streaming): splits the final content into a sequence of Anthropic content_block events
@@ -740,10 +813,18 @@ pub(crate) fn render_sse(
     model: &str,
     content: Vec<Value>,
     stop_reason: &str,
+    stop_details: Option<&Value>,
     input_tokens: i32,
     output_tokens: i32,
 ) -> Response {
-    let events = build_sse_events(model, content, stop_reason, input_tokens, output_tokens);
+    let events = build_sse_events(
+        model,
+        content,
+        stop_reason,
+        stop_details,
+        input_tokens,
+        output_tokens,
+    );
     let stream = stream::iter(
         events
             .into_iter()
@@ -763,6 +844,7 @@ fn build_sse_events(
     model: &str,
     content: Vec<Value>,
     stop_reason: &str,
+    stop_details: Option<&Value>,
     input_tokens: i32,
     output_tokens: i32,
 ) -> Vec<SseEvent> {
@@ -863,11 +945,16 @@ fn build_sse_events(
         }
     }
 
+    // Refusal only: `stop_details` rides inside `message_delta.delta`.
+    let mut delta = json!({"stop_reason": stop_reason});
+    if let Some(details) = stop_details {
+        delta["stop_details"] = details.clone();
+    }
     events.push(SseEvent::new(
         "message_delta",
         json!({
             "type": "message_delta",
-            "delta": {"stop_reason": stop_reason},
+            "delta": delta,
             "usage": {"output_tokens": output_tokens}
         }),
     ));
@@ -997,7 +1084,7 @@ mod tests {
             json!({"type": "text", "text": "done"}),
             json!({"type": "tool_use", "id": "toolu_exec", "name": "exec", "input": {"cmd": "ls"}}),
         ];
-        let events = build_sse_events("claude-sonnet-4-8", content, "tool_use", 10, 5);
+        let events = build_sse_events("claude-sonnet-4-8", content, "tool_use", None, 10, 5);
 
         // Must contain message_start / message_delta(stop_reason) / message_stop
         assert_eq!(events.first().unwrap().event, "message_start");
@@ -1059,6 +1146,30 @@ mod tests {
             query: Some(q.to_string()),
             error: None,
         })
+    }
+
+    #[test]
+    fn flush_content_result_references_its_server_tool_use() {
+        let tool_uses = vec![tu("web_search")];
+        let searched = vec![fake_results("rust 2026")];
+        let content = build_flush_content(
+            Vec::new(),
+            "answer",
+            &tool_uses,
+            &searched,
+            &names(&[]),
+            &nomap(),
+        );
+        let srv = content
+            .iter()
+            .find(|c| c["type"] == "server_tool_use")
+            .expect("server_tool_use block");
+        let res = content
+            .iter()
+            .find(|c| c["type"] == "web_search_tool_result")
+            .expect("web_search_tool_result block");
+        assert!(srv["id"].as_str().is_some_and(|id| !id.is_empty()));
+        assert_eq!(res["tool_use_id"], srv["id"], "result must reference its server_tool_use");
     }
 
     #[test]
@@ -1583,5 +1694,93 @@ mod tests {
             "distinct inputs must both be kept. content={:?}",
             content
         );
+    }
+
+    // ---- upstream content-filter refusal ----
+
+    fn refusal(explanation: &str) -> UpstreamRefusal {
+        UpstreamRefusal {
+            explanation: explanation.to_string(),
+            stop_details: Some(json!({"type": "refusal", "category": "cyber"})),
+        }
+    }
+
+    #[test]
+    fn refused_round_is_terminal_and_drops_tool_uses() {
+        let mut text = String::new();
+        let mut tool_uses = vec![tu("web_search")];
+        // Even if a context-window / max_tokens override was recorded first, refusal wins.
+        let mut stop_reason_override = Some("max_tokens".to_string());
+
+        let details = finalize_refused_round(
+            refusal("Blocked by policy."),
+            &mut text,
+            &mut tool_uses,
+            &mut stop_reason_override,
+        );
+
+        assert_eq!(stop_reason_override.as_deref(), Some("refusal"));
+        assert!(tool_uses.is_empty());
+        assert_eq!(text, "Blocked by policy.");
+        assert_eq!(details, Some(json!({"type": "refusal", "category": "cyber"})));
+        // With no tool_use left, the loop cannot enter another search round.
+        assert!(!should_search_round(0, &tool_uses));
+        assert_eq!(
+            resolve_flush_stop_reason(stop_reason_override.as_deref(), true, &[]),
+            "refusal"
+        );
+    }
+
+    #[test]
+    fn refused_round_keeps_partial_text_without_appending_explanation() {
+        let mut text = "partial answer".to_string();
+        let mut tool_uses = Vec::new();
+        let mut stop_reason_override = None;
+
+        finalize_refused_round(
+            refusal("Blocked by policy."),
+            &mut text,
+            &mut tool_uses,
+            &mut stop_reason_override,
+        );
+
+        assert_eq!(text, "partial answer");
+        assert_eq!(stop_reason_override.as_deref(), Some("refusal"));
+    }
+
+    #[test]
+    fn refusal_stop_details_are_rendered_in_sse_and_json() {
+        let details = json!({"type": "refusal", "category": "cyber"});
+        let content = vec![json!({"type": "text", "text": "Blocked by policy."})];
+
+        let events = build_sse_events(
+            "claude-sonnet-4-8",
+            content.clone(),
+            "refusal",
+            Some(&details),
+            10,
+            5,
+        );
+        let delta = events.iter().find(|e| e.event == "message_delta").unwrap();
+        assert_eq!(delta.data["delta"]["stop_reason"], "refusal");
+        assert_eq!(delta.data["delta"]["stop_details"], details);
+
+        let body = build_json_body(
+            "claude-sonnet-4-8",
+            content.clone(),
+            "refusal",
+            Some(&details),
+            10,
+            5,
+        );
+        assert_eq!(body["stop_reason"], "refusal");
+        assert_eq!(body["stop_details"], details);
+
+        // Normal completions carry no stop_details in either rendering.
+        let events = build_sse_events("claude-sonnet-4-8", content.clone(), "end_turn", None, 10, 5);
+        let delta = events.iter().find(|e| e.event == "message_delta").unwrap();
+        assert!(delta.data["delta"].get("stop_details").is_none());
+        let body = build_json_body("claude-sonnet-4-8", content, "end_turn", None, 10, 5);
+        assert!(body.get("stop_details").is_none());
     }
 }

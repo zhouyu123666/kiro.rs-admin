@@ -670,6 +670,14 @@ fn validate(parts: AssistantParts, usage: Value) -> Outcome {
                 usage,
             };
         }
+        // 被内容过滤拒答时正文是拒答说明，不是摘要；存下来会污染后续上下文。
+        crate::anthropic::stream::REFUSAL_STOP_REASON => {
+            return Outcome::Failed {
+                code: "content_filter",
+                message: "upstream content filter refused the compaction request".to_string(),
+                usage,
+            };
+        }
         _ => {}
     }
     if !parts.tool_calls.is_empty() {
@@ -1140,5 +1148,17 @@ mod tests {
             .unwrap();
         assert!(restored.contains(summary));
         assert!(restored.contains("prior conversation state"));
+    }
+
+    #[test]
+    fn refused_compaction_is_failed_not_stored_as_summary() {
+        // 拒答时正文是拒答说明；不能当摘要存下来。
+        assert!(matches!(
+            validate(parts("Blocked by policy.", "refusal"), json!({})),
+            Outcome::Failed {
+                code: "content_filter",
+                ..
+            }
+        ));
     }
 }

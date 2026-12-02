@@ -101,7 +101,8 @@ impl UsageRecordHook {
         if let Some(a) = &self.aggregator {
             a.ingest(&rec);
         }
-        if status == "success" && self.key_id != 0 {
+        // 系统 Key 固定为 id=0，同样要累计 token / credits，不能按 id 排除。
+        if status == "success" {
             if let Some(m) = &self.client_keys {
                 m.record_usage(
                     self.key_id,
@@ -1329,6 +1330,8 @@ async fn handle_non_stream_request(
     let mut tool_uses: Vec<serde_json::Value> = Vec::new();
     let mut has_tool_use = false;
     let mut stop_reason = "end_turn".to_string();
+    // 上游内容过滤拒答。拒答是终态，循环结束后统一覆盖其它 stop_reason。
+    let mut refusal: Option<super::stream::UpstreamRefusal> = None;
     // Kiro 上下文占用百分比，是最终输入计费的首要依据。
     let mut context_usage_percentage: Option<f64> = None;
     // meteringEvent 上报的 credit 计费量（上游真实下发）；
@@ -1367,18 +1370,11 @@ async fn handle_non_stream_request(
                         }
                         Event::Metadata(metadata) => {
                             if metadata.is_content_filtered() {
-                                stop_reason = "refusal".to_string();
-                                if text_content.trim().is_empty() {
-                                    text_content.push_str(
-                                        metadata
-                                            .refusal_explanation()
-                                            .unwrap_or(super::stream::UPSTREAM_REFUSAL_MESSAGE),
-                                    );
-                                }
                                 tracing::warn!(
-                                    category = ?metadata.refusal_category(),
-                                    "上游模型因内容策略拒绝响应"
+                                    "上游模型因内容策略拒绝响应: {}",
+                                    metadata.refusal_detail()
                                 );
+                                refusal = Some(super::stream::UpstreamRefusal::from_metadata(&metadata));
                             } else {
                                 tracing::debug!(
                                     stop_reason = ?metadata.stop_reason,
@@ -1450,14 +1446,23 @@ async fn handle_non_stream_request(
         }
     }
 
-    // 收尾：若仍有未收到 stop=true 的工具调用缓冲（上游在参数写到一半时截断），
-    // finish() 返回 IncompleteJson。已有错误则保持不变。
-    if tool_json_error.is_none()
-        && let Err(e) = tool_accumulator.finish()
-    {
-        tracing::error!("{}", e);
-        tool_json_error = Some(e);
-    }
+    // 拒答是终态：不论之后是否还收到上下文用量 100% / ContentLengthExceededException，
+    // 都以 refusal 结束；被打断的半截工具调用直接丢弃，不当作上游 JSON 错误。
+    let (refusal_explanation, stop_details) = if let Some(refusal) = refusal {
+        stop_reason = super::stream::REFUSAL_STOP_REASON.to_string();
+        tool_json_error = None;
+        (Some(refusal.explanation), refusal.stop_details)
+    } else {
+        // 收尾：若仍有未收到 stop=true 的工具调用缓冲（上游在参数写到一半时截断），
+        // finish() 返回 IncompleteJson。已有错误则保持不变。
+        if tool_json_error.is_none()
+            && let Err(e) = tool_accumulator.finish()
+        {
+            tracing::error!("{}", e);
+            tool_json_error = Some(e);
+        }
+        (None, None)
+    };
 
     // 工具调用 JSON 半截 / 非法：非流式路径尚未发送任何字节，直接回 502，
     // 明确暴露上游问题，而不是把无法解析的参数当成完整调用返回。
@@ -1478,7 +1483,7 @@ async fn handle_non_stream_request(
             .into_response();
     }
 
-    // 确定 stop_reason
+    // 确定 stop_reason（拒答时 stop_reason 已是 refusal，不会被改写）
     if has_tool_use && stop_reason == "end_turn" {
         stop_reason = "tool_use".to_string();
     }
@@ -1501,6 +1506,14 @@ async fn handle_non_stream_request(
         native_redacted_thinking,
     );
     content.extend(tool_uses);
+
+    // 拒答且没有任何正文 / 工具调用：把说明补成可见文本，让不认识 `stop_details`
+    // 的客户端也能看到原因。已有输出时不往半截回答后面追加拒答文案。
+    if let Some(explanation) = refusal_explanation
+        && !has_visible_output(&content)
+    {
+        content.push(json!({ "type": "text", "text": explanation }));
+    }
 
     if content.is_empty() && stop_reason == "end_turn" {
         tracing::warn!("上游响应正常结束，但没有产生任何 assistant 内容");
@@ -1561,7 +1574,7 @@ async fn handle_non_stream_request(
     let cache_read_tokens = resolved_cache.read;
 
     // 构建 Anthropic 响应
-    let response_body = json!({
+    let mut response_body = json!({
         "id": format!("msg_{}", Uuid::new_v4().to_string().replace('-', "")),
         "type": "message",
         "role": "assistant",
@@ -1580,6 +1593,10 @@ async fn handle_non_stream_request(
             }
         }
     });
+    // 官方约定：非流式拒答时 `stop_details` 位于响应体顶层。
+    if let Some(details) = stop_details {
+        response_body["stop_details"] = details;
+    }
 
     // decode=读响应体 + 解析事件流的耗时（非流式路径）
     tracer.mark_stage("decode", stage_decode_start.elapsed());
@@ -1611,6 +1628,20 @@ async fn handle_non_stream_request(
         },
     );
     (StatusCode::OK, Json(response_body)).into_response()
+}
+
+/// content 里是否已有客户端可见的输出（正文或工具调用）；thinking 块不算。
+fn has_visible_output(content: &[serde_json::Value]) -> bool {
+    content.iter().any(|block| {
+        match block.get("type").and_then(|v| v.as_str()) {
+            Some("text") => block
+                .get("text")
+                .and_then(|v| v.as_str())
+                .is_some_and(|text| !text.trim().is_empty()),
+            Some("tool_use") => true,
+            _ => false,
+        }
+    })
 }
 
 fn build_non_stream_content(
@@ -2185,6 +2216,71 @@ fn create_buffered_sse_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn usage_hook_for(
+        keys: &std::sync::Arc<crate::admin::client_keys::ClientKeyManager>,
+        key_id: u64,
+    ) -> UsageRecordHook {
+        UsageRecordHook {
+            recorder: None,
+            aggregator: None,
+            client_keys: Some(keys.clone()),
+            key_id,
+            model: "claude-sonnet-4.5".to_string(),
+            started_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn visible_output_ignores_thinking_and_blank_text() {
+        assert!(!has_visible_output(&[]));
+        assert!(!has_visible_output(&[
+            json!({"type": "thinking", "thinking": "hmm"}),
+            json!({"type": "redacted_thinking", "data": "x"}),
+            json!({"type": "text", "text": "  \n"}),
+        ]));
+        assert!(has_visible_output(&[json!({"type": "text", "text": "hi"})]));
+        assert!(has_visible_output(&[
+            json!({"type": "thinking", "thinking": "hmm"}),
+            json!({"type": "tool_use", "id": "toolu_1", "name": "exec", "input": {}}),
+        ]));
+    }
+
+    #[test]
+    fn system_key_usage_is_recorded_on_success() {
+        // 回归：系统 Key 固定 id=0，过去被 `key_id != 0` 排除，token / credits 永远是 0。
+        let keys = std::sync::Arc::new(crate::admin::client_keys::ClientKeyManager::new());
+        keys.ensure_system_key("默认密钥".into(), None, "sk-kiro-abc".into());
+        let regular = keys.create("regular".to_string(), None, None);
+
+        usage_hook_for(&keys, 0).record(1, 100, 50, 7, 9, 1.5, "success");
+        usage_hook_for(&keys, regular.id).record(1, 10, 5, 0, 0, 0.25, "success");
+
+        let list = keys.list();
+        let system = list.iter().find(|k| k.id == 0).unwrap();
+        assert_eq!(system.total_input_tokens, 100);
+        assert_eq!(system.total_output_tokens, 50);
+        assert_eq!(system.total_cache_creation_tokens, 7);
+        assert_eq!(system.total_cache_read_tokens, 9);
+        assert!((system.total_credits - 1.5).abs() < 1e-9);
+        let regular = list.iter().find(|k| k.id == regular.id).unwrap();
+        assert_eq!(regular.total_input_tokens, 10);
+        assert_eq!(regular.total_output_tokens, 5);
+    }
+
+    #[test]
+    fn failed_requests_do_not_accumulate_key_usage() {
+        let keys = std::sync::Arc::new(crate::admin::client_keys::ClientKeyManager::new());
+        keys.ensure_system_key("默认密钥".into(), None, "sk-kiro-abc".into());
+
+        usage_hook_for(&keys, 0).record(1, 100, 50, 0, 0, 1.0, "error");
+
+        let list = keys.list();
+        let system = list.iter().find(|k| k.id == 0).unwrap();
+        assert_eq!(system.total_input_tokens, 0);
+        assert_eq!(system.total_output_tokens, 0);
+        assert_eq!(system.total_credits, 0.0);
+    }
 
     #[test]
     fn bedrock_client_validation_errors_map_to_400() {

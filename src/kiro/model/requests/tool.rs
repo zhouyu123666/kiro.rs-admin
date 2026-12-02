@@ -78,7 +78,8 @@ fn is_false(b: &bool) -> bool {
 }
 
 impl ToolResult {
-    /// 创建成功的工具结果
+    /// 创建成功的工具结果（生产路径直接构造结构体以保留结构化内容块，这里仅供测试使用）
+    #[cfg(test)]
     pub fn success(tool_use_id: impl Into<String>, content: impl Into<String>) -> Self {
         let mut map = serde_json::Map::new();
         map.insert(
@@ -94,7 +95,8 @@ impl ToolResult {
         }
     }
 
-    /// 创建错误的工具结果
+    /// 创建错误的工具结果（仅供测试使用）
+    #[cfg(test)]
     pub fn error(tool_use_id: impl Into<String>, error_message: impl Into<String>) -> Self {
         let mut map = serde_json::Map::new();
         map.insert(

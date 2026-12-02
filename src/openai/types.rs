@@ -1167,7 +1167,18 @@ pub fn finish_reason_from_anthropic(stop_reason: &str) -> &'static str {
     match stop_reason {
         "tool_use" => "tool_calls",
         "max_tokens" | "model_context_window_exceeded" => "length",
+        // 上游内容过滤拒答：不能报成 stop，否则客户端会把拒答说明当成正常回答。
+        crate::anthropic::stream::REFUSAL_STOP_REASON => "content_filter",
         _ => "stop",
+    }
+}
+
+/// Anthropic `stop_reason` → Responses `incomplete_details.reason`；`None` 表示正常完成。
+pub fn incomplete_reason_for_stop(stop_reason: Option<&str>) -> Option<&'static str> {
+    match stop_reason? {
+        "max_tokens" | "model_context_window_exceeded" => Some("max_output_tokens"),
+        crate::anthropic::stream::REFUSAL_STOP_REASON => Some("content_filter"),
+        _ => None,
     }
 }
 

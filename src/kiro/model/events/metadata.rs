@@ -53,6 +53,44 @@ impl MetadataEvent {
             .refusal
             .as_ref()
             .and_then(|refusal| refusal.category.as_deref())
+            .map(str::trim)
+            .filter(|category| !category.is_empty())
+    }
+
+    /// 转成 Anthropic 官方的 `stop_details` 对象。
+    ///
+    /// 只输出 `type` / `category` / `explanation` 三个标准字段；`category` 统一小写
+    /// （Kiro 给的是 `CYBER`，官方是 `cyber`）。两个字段都没有时返回 `None`，
+    /// 调用方按官方约定输出 `stop_details: null`。
+    pub fn anthropic_stop_details(&self) -> Option<serde_json::Value> {
+        let category = self.refusal_category();
+        let explanation = self.refusal_explanation();
+        if category.is_none() && explanation.is_none() {
+            return None;
+        }
+
+        let mut details = serde_json::Map::new();
+        details.insert("type".to_string(), serde_json::json!("refusal"));
+        if let Some(category) = category {
+            details.insert(
+                "category".to_string(),
+                serde_json::json!(category.to_ascii_lowercase()),
+            );
+        }
+        if let Some(explanation) = explanation {
+            details.insert("explanation".to_string(), serde_json::json!(explanation));
+        }
+        Some(serde_json::Value::Object(details))
+    }
+
+    /// 供日志使用的单行描述，形如 `CYBER: 说明`。
+    pub fn refusal_detail(&self) -> String {
+        match (self.refusal_category(), self.refusal_explanation()) {
+            (Some(category), Some(explanation)) => format!("{category}: {explanation}"),
+            (Some(category), None) => category.to_string(),
+            (None, Some(explanation)) => explanation.to_string(),
+            (None, None) => "no refusal details".to_string(),
+        }
     }
 }
 
@@ -86,5 +124,45 @@ mod tests {
             event.refusal_explanation(),
             Some("The selected model cannot continue this conversation.")
         );
+    }
+
+    fn metadata(json: &str) -> MetadataEvent {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn anthropic_stop_details_uses_standard_fields_and_lowercase_category() {
+        let event = metadata(
+            r#"{"stopReason":"CONTENT_FILTERED","stopDetails":{"refusal":{"category":"CYBER","explanation":" blocked ","extra":"x"}}}"#,
+        );
+        assert_eq!(
+            event.anthropic_stop_details(),
+            Some(serde_json::json!({
+                "type": "refusal",
+                "category": "cyber",
+                "explanation": "blocked"
+            }))
+        );
+        assert_eq!(event.refusal_detail(), "CYBER: blocked");
+    }
+
+    #[test]
+    fn anthropic_stop_details_omits_missing_fields() {
+        let only_category = metadata(
+            r#"{"stopReason":"CONTENT_FILTERED","stopDetails":{"refusal":{"category":"BIO"}}}"#,
+        );
+        assert_eq!(
+            only_category.anthropic_stop_details(),
+            Some(serde_json::json!({"type": "refusal", "category": "bio"}))
+        );
+
+        let blank = metadata(
+            r#"{"stopReason":"CONTENT_FILTERED","stopDetails":{"refusal":{"category":"  ","explanation":""}}}"#,
+        );
+        assert_eq!(blank.anthropic_stop_details(), None);
+
+        let none = metadata(r#"{"stopReason":"CONTENT_FILTERED"}"#);
+        assert_eq!(none.anthropic_stop_details(), None);
+        assert_eq!(none.refusal_detail(), "no refusal details");
     }
 }

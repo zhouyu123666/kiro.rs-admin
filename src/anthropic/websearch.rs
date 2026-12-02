@@ -357,7 +357,7 @@ fn generate_websearch_events(
     ));
 
     // 5. content_block_start (web_search_tool_result, index 2)
-    // 官方 API 的 web_search_tool_result 没有 tool_use_id 字段
+    // 官方 API 要求 tool_use_id 指向对应的 server_tool_use，AI SDK 等严格客户端缺了会解析失败
     let search_content = websearch_result_content(&search_results);
 
     events.push(SseEvent::new(
@@ -367,6 +367,7 @@ fn generate_websearch_events(
             "index": 2,
             "content_block": {
                 "type": "web_search_tool_result",
+                "tool_use_id": tool_use_id,
                 "content": search_content
             }
         }),
@@ -519,6 +520,7 @@ fn build_websearch_content(
         }),
         json!({
             "type": "web_search_tool_result",
+            "tool_use_id": tool_use_id,
             "content": websearch_result_content(search_results)
         }),
         json!({"type": "text", "text": generate_search_summary(query, search_results)}),
@@ -559,7 +561,14 @@ fn render_websearch_response(
         let content = build_websearch_content(&query, &tool_use_id, &search_results);
         let summary = generate_search_summary(&query, &search_results);
         let output_tokens = (summary.len() as i32 + 3) / 4;
-        super::websearch_loop::render_json(&model, content, "end_turn", input_tokens, output_tokens)
+        super::websearch_loop::render_json(
+            &model,
+            content,
+            "end_turn",
+            None,
+            input_tokens,
+            output_tokens,
+        )
     }
 }
 
@@ -675,6 +684,36 @@ mod tests {
                 block["type"] == "server_tool_use" && block["name"] == "web_search"
             })
         );
+    }
+
+    #[test]
+    fn web_search_tool_result_references_server_tool_use_id() {
+        // 流式：结果块的 tool_use_id 必须等于前面 server_tool_use 的 id
+        let events = generate_websearch_events("claude-sonnet-4", "rust", "srvtoolu_abc", None, 12);
+        let server_block = events
+            .iter()
+            .find(|e| {
+                e.event == "content_block_start"
+                    && e.data["content_block"]["type"] == "server_tool_use"
+            })
+            .expect("server_tool_use block");
+        assert_eq!(server_block.data["content_block"]["id"], "srvtoolu_abc");
+        let result_block = events
+            .iter()
+            .find(|e| {
+                e.event == "content_block_start"
+                    && e.data["content_block"]["type"] == "web_search_tool_result"
+            })
+            .expect("web_search_tool_result block");
+        assert_eq!(result_block.data["content_block"]["tool_use_id"], "srvtoolu_abc");
+
+        // 非流式：同一约束
+        let content = build_websearch_content("rust", "srvtoolu_abc", &None);
+        let block = content
+            .iter()
+            .find(|b| b["type"] == "web_search_tool_result")
+            .expect("web_search_tool_result block");
+        assert_eq!(block["tool_use_id"], "srvtoolu_abc");
     }
 
     #[test]

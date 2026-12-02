@@ -9,6 +9,9 @@ use uuid::Uuid;
 
 use crate::kiro::model::events::Event;
 
+/// 上游内容过滤拒答对应的 Anthropic `stop_reason`。
+pub(crate) const REFUSAL_STOP_REASON: &str = "refusal";
+
 const TOOL_USE_XML_PREFIX: &str = "<tool_use";
 const TOOL_USE_XML_CLOSE: &str = "</tool_use>";
 
@@ -1178,6 +1181,8 @@ pub struct SseStateManager {
     stop_reason: Option<String>,
     /// 是否有工具调用
     has_tool_use: bool,
+    /// 上游拒答的标准化 `stop_details`，仅在 `stop_reason == "refusal"` 时随 `message_delta` 发送
+    refusal_stop_details: Option<serde_json::Value>,
 }
 
 impl Default for SseStateManager {
@@ -1196,6 +1201,7 @@ impl SseStateManager {
             next_block_index: 0,
             stop_reason: None,
             has_tool_use: false,
+            refusal_stop_details: None,
         }
     }
 
@@ -1218,9 +1224,32 @@ impl SseStateManager {
         self.has_tool_use = has;
     }
 
-    /// 设置 stop_reason
+    /// 设置 stop_reason。`refusal` 是终态：拒答之后同一条流里再到的
+    /// contextUsage / exception / 工具 JSON 错误不得把它覆盖成 `max_tokens` 之类的可重试原因。
     pub fn set_stop_reason(&mut self, reason: impl Into<String>) {
+        if self.is_refused() {
+            return;
+        }
         self.stop_reason = Some(reason.into());
+    }
+
+    /// 上游是否已因内容策略拒答。
+    pub fn is_refused(&self) -> bool {
+        self.stop_reason.as_deref() == Some(REFUSAL_STOP_REASON)
+    }
+
+    /// 记录上游拒答的标准化 `stop_details`。
+    pub fn set_refusal_stop_details(&mut self, details: Option<serde_json::Value>) {
+        self.refusal_stop_details = details;
+    }
+
+    /// 拒答时的 `stop_details`；未拒答或上游没给任何细节时为 `None`。
+    pub fn refusal_stop_details(&self) -> Option<&serde_json::Value> {
+        if self.is_refused() {
+            self.refusal_stop_details.as_ref()
+        } else {
+            None
+        }
     }
 
     /// 检查是否存在非 thinking 类型的内容块（如 text 或 tool_use）
@@ -1369,14 +1398,19 @@ impl SseStateManager {
         // 发送 message_delta
         if !self.message_delta_sent {
             self.message_delta_sent = true;
+            let mut delta = json!({
+                "stop_reason": self.get_stop_reason(),
+                "stop_sequence": null
+            });
+            // 官方约定：拒答时 `stop_details` 放在 `message_delta.delta` 里。
+            if let Some(details) = self.refusal_stop_details() {
+                delta["stop_details"] = details.clone();
+            }
             events.push(SseEvent::new(
                 "message_delta",
                 json!({
                     "type": "message_delta",
-                    "delta": {
-                        "stop_reason": self.get_stop_reason(),
-                        "stop_sequence": null
-                    },
+                    "delta": delta,
                     "usage": {
                         "input_tokens": input_tokens,
                         "output_tokens": output_tokens,
@@ -1415,6 +1449,29 @@ pub(crate) const UPSTREAM_EMPTY_COMPLETION_MESSAGE: &str =
 /// `metadataEvent` 未携带具体解释时使用的可见拒绝文案。
 pub(crate) const UPSTREAM_REFUSAL_MESSAGE: &str =
     "The upstream model refused to continue this conversation.";
+
+/// 一次上游拒答的对外表达：可见说明 + Anthropic 官方格式的 `stop_details`。
+///
+/// 流式上下文自己维护等价状态；非流式路径与 web_search 循环共用这个结构。
+#[derive(Debug, Clone)]
+pub(crate) struct UpstreamRefusal {
+    /// 可见说明；上游没给 explanation 时用 [`UPSTREAM_REFUSAL_MESSAGE`]。
+    pub explanation: String,
+    /// 上游没给任何细节时为 `None`。
+    pub stop_details: Option<serde_json::Value>,
+}
+
+impl UpstreamRefusal {
+    pub(crate) fn from_metadata(metadata: &crate::kiro::model::events::MetadataEvent) -> Self {
+        Self {
+            explanation: metadata
+                .refusal_explanation()
+                .unwrap_or(UPSTREAM_REFUSAL_MESSAGE)
+                .to_string(),
+            stop_details: metadata.anthropic_stop_details(),
+        }
+    }
+}
 
 /// 流处理上下文
 pub struct StreamContext {
@@ -1492,6 +1549,9 @@ pub struct StreamContext {
     tool_use_xml_filter: ToolUseXmlLeakFilter,
     /// 正常 EOF 时是否检测到了“成功但无任何输出”的上游协议错误。
     empty_completion_error: bool,
+    /// 上游拒答时的可见说明。推迟到收尾、且只在本轮没有其它正文时写入，
+    /// 避免把拒答文案接在半截回答后面。
+    refusal_explanation: Option<String>,
 }
 
 impl StreamContext {
@@ -1575,6 +1635,7 @@ impl StreamContext {
             repeat_guard_tripped: false,
             tool_json_accumulator: ToolJsonAccumulator::new(),
             tool_json_error: None,
+            refusal_explanation: None,
             tool_use_xml_filter: ToolUseXmlLeakFilter::default(),
             empty_completion_error: false,
         }
@@ -1671,15 +1732,17 @@ impl StreamContext {
                     return Vec::new();
                 }
 
-                let explanation = metadata
-                    .refusal_explanation()
-                    .unwrap_or(UPSTREAM_REFUSAL_MESSAGE);
-                self.state_manager.set_stop_reason("refusal");
-                tracing::warn!(
-                    category = ?metadata.refusal_category(),
-                    "上游模型因内容策略拒绝响应"
+                tracing::warn!("上游模型因内容策略拒绝响应: {}", metadata.refusal_detail());
+                self.state_manager.set_stop_reason(REFUSAL_STOP_REASON);
+                self.state_manager
+                    .set_refusal_stop_details(metadata.anthropic_stop_details());
+                self.refusal_explanation = Some(
+                    metadata
+                        .refusal_explanation()
+                        .unwrap_or(UPSTREAM_REFUSAL_MESSAGE)
+                        .to_string(),
                 );
-                self.process_assistant_response(explanation)
+                Vec::new()
             }
             Event::ContextUsage(context_usage) => {
                 self.context_usage_percentage = Some(context_usage.context_usage_percentage);
@@ -2607,10 +2670,28 @@ impl StreamContext {
         // 如果整个流中只产生了 thinking 块，没有 text 也没有 tool_use，
         // 则设置 stop_reason 为 max_tokens（表示模型耗尽了 token 预算在思考上），
         // 并补发一套完整的 text 事件（内容为一个空格），确保 content 数组中有 text 块
-        if self.thinking_enabled
+        let refused = self.state_manager.is_refused();
+        let only_thinking = self.thinking_enabled
             && self.thinking_block_index.is_some()
-            && !self.state_manager.has_non_thinking_blocks()
-        {
+            && !self.state_manager.has_non_thinking_blocks();
+        if refused {
+            // 拒答：只有本轮没有任何正文 / 工具调用时才把说明写成可见文本，
+            // 让不认识 `stop_details` 的客户端也能看到原因；已有输出时只靠
+            // `stop_reason` + `stop_details` 表达，不往半截回答后面追加文案。
+            // 用「是否真的发出过 tool_use 块」判断，而不是 has_tool_use：后者在收到
+            // 第一个参数分片时就置位，被拒答打断的半截调用并没有发给客户端。
+            let no_visible_output =
+                self.output_text.trim().is_empty() && self.tool_block_indices.is_empty();
+            if only_thinking || no_visible_output {
+                let explanation = self
+                    .refusal_explanation
+                    .take()
+                    .unwrap_or_else(|| UPSTREAM_REFUSAL_MESSAGE.to_string());
+                self.output_text.push_str(&explanation);
+                self.refresh_output_tokens();
+                events.extend(self.create_text_delta_events(&explanation));
+            }
+        } else if only_thinking {
             self.state_manager.set_stop_reason("max_tokens");
             events.extend(self.create_text_delta_events(" "));
         }
@@ -2623,7 +2704,11 @@ impl StreamContext {
 
         // 收尾检查工具调用累积器：若仍有 tool_use 从未收到 stop=true（上游在参数
         // 写到一半时截断），记为错误。process_tool_use 中已置位的错误保持不变。
-        if self.tool_json_error.is_none()
+        if refused {
+            // 拒答可能打断在工具调用中途：丢弃未完成的调用，不当作上游 JSON 错误上报，
+            // 否则客户端收到的是可重试的 error 而不是 refusal。
+            self.tool_json_error = None;
+        } else if self.tool_json_error.is_none()
             && let Err(e) = self.tool_json_accumulator.finish()
         {
             tracing::error!("{}", e);
@@ -2948,6 +3033,182 @@ mod tests {
         }));
         assert!(events.iter().any(|event| event.event == "message_stop"));
         assert!(events.iter().all(|event| event.event != "error"));
+    }
+
+    // ---- 拒答终态与 stop_details ----
+
+    fn refusal_metadata(refusal: serde_json::Value) -> Event {
+        Event::Metadata(
+            serde_json::from_value(serde_json::json!({
+                "stopReason": "CONTENT_FILTERED",
+                "stopDetails": { "refusal": refusal }
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn cyber_refusal() -> Event {
+        refusal_metadata(serde_json::json!({
+            "category": "CYBER",
+            "explanation": "Blocked by policy."
+        }))
+    }
+
+    fn refusal_ctx(thinking: bool) -> StreamContext {
+        StreamContext::new_with_thinking(
+            "claude-opus-5",
+            10,
+            thinking,
+            HashMap::new(),
+            std::collections::HashSet::new(),
+        )
+    }
+
+    fn message_delta(events: &[SseEvent]) -> &serde_json::Value {
+        &events
+            .iter()
+            .find(|event| event.event == "message_delta")
+            .expect("message_delta must be emitted")
+            .data["delta"]
+    }
+
+    #[test]
+    fn refusal_emits_anthropic_stop_details_in_message_delta() {
+        let mut ctx = refusal_ctx(false);
+        let mut events = ctx.generate_initial_events();
+        events.extend(ctx.process_kiro_event(&cyber_refusal()));
+        events.extend(ctx.generate_final_events());
+
+        let delta = message_delta(&events);
+        assert_eq!(delta["stop_reason"], "refusal");
+        assert_eq!(
+            delta["stop_details"],
+            serde_json::json!({
+                "type": "refusal",
+                "category": "cyber",
+                "explanation": "Blocked by policy."
+            })
+        );
+    }
+
+    #[test]
+    fn refusal_without_details_omits_stop_details_and_uses_default_text() {
+        let mut ctx = refusal_ctx(false);
+        let mut events = ctx.generate_initial_events();
+        events.extend(ctx.process_kiro_event(&refusal_metadata(serde_json::json!({}))));
+        events.extend(ctx.generate_final_events());
+
+        let delta = message_delta(&events);
+        assert_eq!(delta["stop_reason"], "refusal");
+        assert!(delta.get("stop_details").is_none());
+        assert_eq!(collect_text_content(&events), UPSTREAM_REFUSAL_MESSAGE);
+    }
+
+    #[test]
+    fn normal_completion_has_no_stop_details() {
+        let mut ctx = refusal_ctx(false);
+        let mut events = ctx.generate_initial_events();
+        events.extend(ctx.process_assistant_response("hello"));
+        events.extend(ctx.generate_final_events());
+
+        let delta = message_delta(&events);
+        assert_eq!(delta["stop_reason"], "end_turn");
+        assert!(delta.get("stop_details").is_none());
+    }
+
+    #[test]
+    fn refusal_is_terminal_against_later_context_and_length_events() {
+        let mut ctx = refusal_ctx(false);
+        let mut events = ctx.generate_initial_events();
+        events.extend(ctx.process_kiro_event(&cyber_refusal()));
+        events.extend(ctx.process_kiro_event(&Event::ContextUsage(
+            crate::kiro::model::events::ContextUsageEvent {
+                context_usage_percentage: 100.0,
+            },
+        )));
+        events.extend(ctx.process_kiro_event(&Event::Exception {
+            exception_type: "ContentLengthExceededException".to_string(),
+            message: "too long".to_string(),
+        }));
+        events.extend(ctx.generate_final_events());
+
+        let delta = message_delta(&events);
+        assert_eq!(delta["stop_reason"], "refusal");
+        assert_eq!(delta["stop_details"]["category"], "cyber");
+    }
+
+    #[test]
+    fn refusal_after_partial_text_does_not_append_explanation() {
+        let mut ctx = refusal_ctx(false);
+        let mut events = ctx.generate_initial_events();
+        events.extend(ctx.process_assistant_response("Here is the first half"));
+        events.extend(ctx.process_kiro_event(&cyber_refusal()));
+        events.extend(ctx.generate_final_events());
+
+        assert_eq!(collect_text_content(&events), "Here is the first half");
+        let delta = message_delta(&events);
+        assert_eq!(delta["stop_reason"], "refusal");
+        assert_eq!(delta["stop_details"]["explanation"], "Blocked by policy.");
+    }
+
+    #[test]
+    fn refusal_with_only_thinking_surfaces_explanation_not_max_tokens() {
+        let mut ctx = refusal_ctx(true);
+        let mut events = ctx.generate_initial_events();
+        events.extend(ctx.process_kiro_event(&Event::ReasoningContent(
+            crate::kiro::model::events::ReasoningContentEvent {
+                text: Some("thinking about it".to_string()),
+                signature: Some("sig".to_string()),
+                redacted_content: None,
+            },
+        )));
+        events.extend(ctx.process_kiro_event(&cyber_refusal()));
+        events.extend(ctx.generate_final_events());
+
+        assert_eq!(message_delta(&events)["stop_reason"], "refusal");
+        assert_eq!(collect_text_content(&events), "Blocked by policy.");
+        assert!(events.iter().all(|event| event.event != "error"));
+    }
+
+    #[test]
+    fn refusal_mid_tool_call_drops_the_call_without_json_error() {
+        let mut ctx = refusal_ctx(false);
+        let mut events = ctx.generate_initial_events();
+        // 参数只写了一半、从未收到 stop=true。
+        events.extend(ctx.process_kiro_event(&Event::ToolUse(tool_evt(
+            "toolu_half",
+            "my_tool",
+            r#"{"path":"/tm"#,
+            false,
+        ))));
+        events.extend(ctx.process_kiro_event(&cyber_refusal()));
+        events.extend(ctx.generate_final_events());
+
+        assert!(ctx.tool_json_error_message().is_none());
+        assert!(events.iter().all(|event| event.event != "error"));
+        assert!(events.iter().all(|event| {
+            event.event != "content_block_start"
+                || event.data["content_block"]["type"] != "tool_use"
+        }));
+        assert_eq!(message_delta(&events)["stop_reason"], "refusal");
+        assert_eq!(collect_text_content(&events), "Blocked by policy.");
+        assert!(events.iter().any(|event| event.event == "message_stop"));
+    }
+
+    #[test]
+    fn incomplete_tool_call_without_refusal_is_still_an_error() {
+        let mut ctx = refusal_ctx(false);
+        let mut events = ctx.generate_initial_events();
+        events.extend(ctx.process_kiro_event(&Event::ToolUse(tool_evt(
+            "toolu_half",
+            "my_tool",
+            r#"{"path":"/tm"#,
+            false,
+        ))));
+        events.extend(ctx.generate_final_events());
+
+        assert!(ctx.tool_json_error_message().is_some());
+        assert!(events.iter().any(|event| event.event == "error"));
     }
 
     #[test]

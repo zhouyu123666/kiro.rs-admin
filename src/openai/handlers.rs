@@ -26,7 +26,8 @@ use super::types::{
     AssistantParts, ChatCompletionRequest, OpenAIConversionError, OpenAIFunctionCall,
     OpenAIMessage, OpenAIToolCall, ResponsesRequest, ToolKindMap,
     assistant_message_for_history, assistant_parts_from_anthropic, chat_message_from_parts,
-    chat_to_anthropic_with_metadata, finish_reason_from_anthropic, openai_error,
+    chat_to_anthropic_with_metadata, finish_reason_from_anthropic, incomplete_reason_for_stop,
+    openai_error,
     response_output_from_parts_with_tools, response_tool_item, responses_to_chat_request,
     responses_usage_json, usage_json,
 };
@@ -339,6 +340,12 @@ async fn convert_responses_non_stream_response(
         Err(resp) => return resp,
     };
     let parts = assistant_parts_from_anthropic(&value);
+    // 与流式同口径：被截断或被上游内容过滤拒答的响应是 incomplete，不能报 completed。
+    let status = if incomplete_reason_for_stop(Some(&parts.stop_reason)).is_some() {
+        "incomplete"
+    } else {
+        "completed"
+    };
     let response_obj = build_responses_object(
         &response_id,
         created_at,
@@ -347,7 +354,7 @@ async fn convert_responses_non_stream_response(
         &parts,
         &tool_kinds,
         &response_config,
-        "completed",
+        status,
     );
 
     messages_for_history.push(assistant_message_for_history(&parts));
@@ -1387,10 +1394,7 @@ impl AnthropicSseTranslator for ResponsesStreamTranslator {
                 .and_then(Value::as_str)
                 .map(str::to_string),
         };
-        let incomplete = matches!(
-            self.stop_reason.as_deref(),
-            Some("max_tokens" | "model_context_window_exceeded")
-        );
+        let incomplete = incomplete_reason_for_stop(self.stop_reason.as_deref()).is_some();
         let status = if incomplete { "incomplete" } else { "completed" };
         let response = build_responses_object(
             &self.meta.response_id,
@@ -1516,7 +1520,9 @@ fn build_responses_object(
         response["metadata"] = metadata;
     }
     if status == "incomplete" {
-        response["incomplete_details"] = json!({ "reason": "max_output_tokens" });
+        let reason =
+            incomplete_reason_for_stop(Some(&parts.stop_reason)).unwrap_or("max_output_tokens");
+        response["incomplete_details"] = json!({ "reason": reason });
     }
     response
 }
@@ -2277,5 +2283,164 @@ mod tests {
         assert_eq!(usage["completion_tokens"], json!(4));
         assert_eq!(usage["total_tokens"], json!(16));
         assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], json!(2));
+    }
+
+    // ---- 上游内容过滤拒答（Anthropic stop_reason = refusal）的 OpenAI 映射 ----
+
+    const REFUSAL_SSE: &str = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\"}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Blocked by policy.\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\"}},\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+
+    fn refusal_message_json() -> Value {
+        json!({
+            "model": "claude-sonnet-4.5",
+            "stop_reason": "refusal",
+            "stop_details": {"type": "refusal", "category": "cyber"},
+            "content": [{"type": "text", "text": "Blocked by policy."}],
+            "usage": {"input_tokens": 5, "output_tokens": 2}
+        })
+    }
+
+    fn block_on_json(response: axum::response::Response) -> Value {
+        let bytes = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn stop_reason_mappings_cover_refusal() {
+        use super::super::types::{finish_reason_from_anthropic, incomplete_reason_for_stop};
+
+        assert_eq!(finish_reason_from_anthropic("refusal"), "content_filter");
+        assert_eq!(finish_reason_from_anthropic("end_turn"), "stop");
+        assert_eq!(finish_reason_from_anthropic("tool_use"), "tool_calls");
+        assert_eq!(finish_reason_from_anthropic("max_tokens"), "length");
+
+        assert_eq!(
+            incomplete_reason_for_stop(Some("refusal")),
+            Some("content_filter")
+        );
+        assert_eq!(
+            incomplete_reason_for_stop(Some("max_tokens")),
+            Some("max_output_tokens")
+        );
+        assert_eq!(
+            incomplete_reason_for_stop(Some("model_context_window_exceeded")),
+            Some("max_output_tokens")
+        );
+        assert_eq!(incomplete_reason_for_stop(Some("end_turn")), None);
+        assert_eq!(incomplete_reason_for_stop(Some("tool_use")), None);
+        assert_eq!(incomplete_reason_for_stop(None), None);
+    }
+
+    #[test]
+    fn chat_stream_refusal_finishes_with_content_filter() {
+        let chunks = run_chat_translator(REFUSAL_SSE, false);
+        let finish = chunks
+            .iter()
+            .find_map(|c| c["choices"][0]["finish_reason"].as_str());
+        assert_eq!(finish, Some("content_filter"));
+    }
+
+    #[test]
+    fn chat_non_stream_refusal_finishes_with_content_filter() {
+        let upstream = (axum::http::StatusCode::OK, axum::Json(refusal_message_json()));
+        let response = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(super::convert_chat_non_stream_response(
+                axum::response::IntoResponse::into_response(upstream),
+            ));
+        let body = block_on_json(response);
+        assert_eq!(body["choices"][0]["finish_reason"], "content_filter");
+        assert_eq!(body["choices"][0]["message"]["content"], "Blocked by policy.");
+    }
+
+    #[test]
+    fn responses_stream_refusal_is_incomplete_with_content_filter() {
+        let events = run_responses_translator(REFUSAL_SSE);
+        assert!(events.iter().all(|(name, _)| name != "response.completed"));
+        let (_, terminal) = events
+            .iter()
+            .find(|(name, _)| name == "response.incomplete")
+            .expect("refusal must end with response.incomplete");
+        assert_eq!(terminal["response"]["status"], "incomplete");
+        assert_eq!(
+            terminal["response"]["incomplete_details"]["reason"],
+            "content_filter"
+        );
+    }
+
+    #[test]
+    fn responses_stream_max_tokens_keeps_max_output_tokens_reason() {
+        let upstream = REFUSAL_SSE.replace(
+            "\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\"}",
+            "\"stop_reason\":\"max_tokens\"",
+        );
+        let events = run_responses_translator(&upstream);
+        let (_, terminal) = events
+            .iter()
+            .find(|(name, _)| name == "response.incomplete")
+            .expect("max_tokens must end with response.incomplete");
+        assert_eq!(
+            terminal["response"]["incomplete_details"]["reason"],
+            "max_output_tokens"
+        );
+    }
+
+    #[test]
+    fn responses_non_stream_refusal_is_incomplete_with_content_filter() {
+        let upstream = (axum::http::StatusCode::OK, axum::Json(refusal_message_json()));
+        let response = tokio::runtime::Runtime::new().unwrap().block_on(
+            super::convert_responses_non_stream_response(
+                axum::response::IntoResponse::into_response(upstream),
+                "resp_refusal".to_string(),
+                1,
+                None,
+                None,
+                false,
+                Vec::new(),
+                ToolKindMap::new(),
+                ResponsesResponseConfig::from_request(
+                    &serde_json::from_value(json!({"model": "gpt-5.6-sol", "input": "hi"}))
+                        .unwrap(),
+                ),
+            ),
+        );
+        let body = block_on_json(response);
+        assert_eq!(body["status"], "incomplete");
+        assert_eq!(body["incomplete_details"]["reason"], "content_filter");
+    }
+
+    #[test]
+    fn responses_non_stream_normal_completion_stays_completed() {
+        let mut message = refusal_message_json();
+        message["stop_reason"] = json!("end_turn");
+        let upstream = (axum::http::StatusCode::OK, axum::Json(message));
+        let response = tokio::runtime::Runtime::new().unwrap().block_on(
+            super::convert_responses_non_stream_response(
+                axum::response::IntoResponse::into_response(upstream),
+                "resp_ok".to_string(),
+                1,
+                None,
+                None,
+                false,
+                Vec::new(),
+                ToolKindMap::new(),
+                ResponsesResponseConfig::from_request(
+                    &serde_json::from_value(json!({"model": "gpt-5.6-sol", "input": "hi"}))
+                        .unwrap(),
+                ),
+            ),
+        );
+        let body = block_on_json(response);
+        assert_eq!(body["status"], "completed");
+        assert!(body.get("incomplete_details").is_none());
     }
 }

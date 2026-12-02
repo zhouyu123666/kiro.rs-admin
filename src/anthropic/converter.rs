@@ -895,12 +895,23 @@ pub fn convert_request_with_mode(
     let chat_trigger_type = determine_chat_trigger_type(req);
 
     // 5. 处理最后一条消息作为 current_message（经过 prefill 预处理，末尾必为 user）
-    let last_message = messages.last().unwrap();
-    let (text_content, images, tool_results) = process_message_content(&last_message.content)?;
-
-    // 6. 转换工具定义（超长名称自动缩短并记录映射；ClaudeCode 模式做内置工具适配）
+    //
+    // 工具定义先转换（超长名称自动缩短并记录映射；ClaudeCode 模式做内置工具适配）：
+    // 当前消息里的 tool_reference 要对照本次请求实际声明的工具做校验。
     let mut tool_name_map = HashMap::new();
     let mut tools = convert_tools(&req.tools, &mut tool_name_map, tool_compatibility_mode)?;
+    // 只取本次请求声明的工具（此时还没补历史占位工具）。历史消息不做这项校验。
+    let available_tool_names: std::collections::HashSet<String> = tools
+        .iter()
+        .map(|tool| tool.tool_specification.name.clone())
+        .collect();
+
+    let last_message = messages.last().unwrap();
+    let (text_content, images, tool_results) = process_message_content(
+        &last_message.content,
+        Some(&available_tool_names),
+        tool_compatibility_mode,
+    )?;
 
     // 收集本次请求声明的所有工具名（原始 client 名），供 `<invoke>` 容错的工具表校验。
     let mut known_tool_names: std::collections::HashSet<String> = req
@@ -922,6 +933,10 @@ pub fn convert_request_with_mode(
         &mut tool_name_map,
         tool_compatibility_mode,
     )?;
+
+    // 7.5. 逐轮剔除历史里位置错乱 / 重复的 tool_result（必须在全局配对之前，
+    // 这样因此落单的 tool_use 会被下面两步一并清理）
+    filter_historical_tool_results(&mut history);
 
     // 8. 验证并过滤 tool_use/tool_result 配对
     // 移除孤立的 tool_result（没有对应的 tool_use）
@@ -1005,10 +1020,14 @@ fn determine_chat_trigger_type(_req: &MessagesRequest) -> String {
 }
 
 /// 处理消息内容，提取文本、图片和工具结果
+///
+/// `available_tool_names` 为 `Some` 时校验 `tool_reference` 引用的工具是否随本次请求提供了定义。
 fn process_message_content(
     content: &serde_json::Value,
+    available_tool_names: Option<&std::collections::HashSet<String>>,
+    mode: ToolCompatibilityMode,
 ) -> Result<(String, Vec<KiroImage>, Vec<ToolResult>), ConversionError> {
-    process_message_content_dedup(content, None)
+    process_message_content_dedup(content, None, available_tool_names, mode)
 }
 
 /// Same as `process_message_content`, but when `dedup` is `Some` it deduplicates images by SHA256:
@@ -1017,6 +1036,8 @@ fn process_message_content(
 fn process_message_content_dedup(
     content: &serde_json::Value,
     mut dedup: Option<&mut std::collections::HashSet<String>>,
+    available_tool_names: Option<&std::collections::HashSet<String>>,
+    mode: ToolCompatibilityMode,
 ) -> Result<(String, Vec<KiroImage>, Vec<ToolResult>), ConversionError> {
     let mut text_parts = Vec::new();
     let mut images = Vec::new();
@@ -1045,22 +1066,25 @@ fn process_message_content_dedup(
                         }
                         "tool_result" => {
                             if let Some(tool_use_id) = block.tool_use_id {
+                                // 与 assistant 侧的 tool_use.id 用同一个映射，保证两侧仍能配对
+                                let tool_use_id = map_tool_use_id_for_kiro(tool_use_id);
                                 let result_content = extract_tool_result_content(
                                     &block.content,
                                     &mut dedup,
                                     &mut images,
-                                );
+                                    available_tool_names,
+                                    mode,
+                                )?;
                                 let is_error = block.is_error.unwrap_or(false);
 
-                                let mut result = if is_error {
-                                    ToolResult::error(&tool_use_id, result_content)
-                                } else {
-                                    ToolResult::success(&tool_use_id, result_content)
-                                };
-                                result.status =
-                                    Some(if is_error { "error" } else { "success" }.to_string());
-
-                                tool_results.push(result);
+                                tool_results.push(ToolResult {
+                                    tool_use_id,
+                                    content: result_content,
+                                    status: Some(
+                                        if is_error { "error" } else { "success" }.to_string(),
+                                    ),
+                                    is_error,
+                                });
                             }
                         }
                         "tool_use" => {
@@ -1122,37 +1146,154 @@ fn extract_kiro_image(
 /// Text elements remain as tool_result placeholder text; blocks with `type=="image"` are extracted into a `KiroImage`
 /// and lifted to the top-level `images` (Amazon Q's `ToolResult` has no image field, so images can only go through the top-level channel).
 /// If a tool_result has only images and no text, the placeholder text "[image attached]" is used.
+///
+/// Claude Code ToolSearch 的结果是结构化的 `tool_reference` 块，必须原样保留（丢掉后模型拿不到
+/// 搜索结果，延迟加载的工具无法启用）。引用里的工具名走与工具定义相同的出站映射。相邻的文本 /
+/// 图片占位合并成一个 `{"text": ..}` 块，并保持与 `tool_reference` 之间的原始顺序。
+///
+/// `available_tool_names` 为 `Some` 时校验被引用的工具随本次请求提供了定义，否则返回 400；
+/// 历史消息传 `None`：`/compact`（不带 tools）或中途卸载 MCP 工具后，历史里的引用仍要能回放。
 fn extract_tool_result_content(
     content: &Option<serde_json::Value>,
     dedup: &mut Option<&mut std::collections::HashSet<String>>,
     images: &mut Vec<KiroImage>,
-) -> String {
-    match content {
-        Some(serde_json::Value::String(s)) => s.clone(),
-        Some(serde_json::Value::Array(arr)) => {
-            let mut parts = Vec::new();
-            let mut had_image = false;
-            for item in arr {
-                if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
-                    parts.push(text.to_string());
-                } else if item.get("type").and_then(|v| v.as_str()) == Some("image")
-                    && let Ok(block) = serde_json::from_value::<ContentBlock>(item.clone())
-                    && let Some(source) = block.source
-                {
-                    had_image = true;
-                    if let Some(placeholder) = extract_kiro_image(&source, dedup, images) {
-                        parts.push(placeholder);
-                    }
-                }
+    available_tool_names: Option<&std::collections::HashSet<String>>,
+    mode: ToolCompatibilityMode,
+) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, ConversionError> {
+    let text_block = |text: String| {
+        let mut map = serde_json::Map::new();
+        map.insert("text".to_string(), serde_json::Value::String(text));
+        map
+    };
+    let Some(serde_json::Value::Array(items)) = content else {
+        return Ok(vec![text_block(match content {
+            Some(serde_json::Value::String(text)) => text.clone(),
+            Some(value) => value.to_string(),
+            None => String::new(),
+        })]);
+    };
+
+    let mut result: Vec<serde_json::Map<String, serde_json::Value>> = Vec::new();
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut had_image = false;
+    for item in items {
+        let block_type = item.get("type").and_then(|value| value.as_str());
+        if block_type == Some("tool_reference") {
+            let tool_name = item
+                .get("tool_name")
+                .and_then(|value| value.as_str())
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| {
+                    ConversionError::UnsupportedToolMapping(
+                        "tool_reference 缺少非空 tool_name".to_string(),
+                    )
+                })?;
+            let mapped_name = mapped_tool_name(tool_name, mode);
+            if let Some(available) = available_tool_names
+                && !available.contains(&mapped_name)
+            {
+                return Err(ConversionError::UnsupportedToolMapping(format!(
+                    "tool_reference 引用的工具 {tool_name} 没有随当前请求提供工具定义"
+                )));
             }
-            if parts.is_empty() && had_image {
-                "[image attached]".to_string()
-            } else {
-                parts.join("\n")
+            // `item.get("tool_name")` 成功说明 item 一定是 object
+            let mut reference = item.as_object().cloned().unwrap_or_default();
+            reference.insert(
+                "tool_name".to_string(),
+                serde_json::Value::String(mapped_name),
+            );
+            push_tool_result_text(&mut result, &mut text_parts);
+            result.push(reference);
+        } else if let Some(text) = item.get("text").and_then(|value| value.as_str()) {
+            text_parts.push(text.to_string());
+        } else if block_type == Some("image")
+            && let Ok(block) = serde_json::from_value::<ContentBlock>(item.clone())
+            && let Some(source) = block.source
+        {
+            had_image = true;
+            if let Some(placeholder) = extract_kiro_image(&source, dedup, images) {
+                text_parts.push(placeholder);
             }
         }
-        Some(v) => v.to_string(),
-        None => String::new(),
+    }
+
+    if result.is_empty() {
+        // 没有结构化块：保持原有的单文本块输出
+        let text = if text_parts.is_empty() && had_image {
+            "[image attached]".to_string()
+        } else {
+            text_parts.join("\n")
+        };
+        return Ok(vec![text_block(text)]);
+    }
+    push_tool_result_text(&mut result, &mut text_parts);
+    Ok(result)
+}
+
+/// 把已累积的文本片段冲刷成一个 `{"text": ..}` 块（没有片段时不产生空块）。
+fn push_tool_result_text(
+    result: &mut Vec<serde_json::Map<String, serde_json::Value>>,
+    text_parts: &mut Vec<String>,
+) {
+    if text_parts.is_empty() {
+        return;
+    }
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "text".to_string(),
+        serde_json::Value::String(std::mem::take(text_parts).join("\n")),
+    );
+    result.push(map);
+}
+
+/// 逐轮过滤历史里的 tool_result：每条历史 user 消息只保留能匹配「紧邻前一条 assistant」的
+/// tool_use 的结果，同一个 ID 只保留第一条。
+///
+/// [`validate_tool_pairing`] 是全局配对——历史里任何位置出现过的 tool_use_id 都算有效，位置错乱
+/// 或重复的历史 tool_result 能通过它，但 Kiro 按轮次校验，会整体拒绝请求。被剔除结果对应的
+/// tool_use 若因此落单，随后由 `validate_tool_pairing` + `remove_orphaned_tool_uses` 清掉。
+///
+/// 前提：`build_history` 已把连续同角色消息合并，历史里 user / assistant 严格交替。
+fn filter_historical_tool_results(history: &mut [Message]) {
+    for index in 0..history.len() {
+        let (before, current_and_after) = history.split_at_mut(index);
+        let Message::User(user) = &mut current_and_after[0] else {
+            continue;
+        };
+        let tool_results = &mut user
+            .user_input_message
+            .user_input_message_context
+            .tool_results;
+        if tool_results.is_empty() {
+            continue;
+        }
+
+        let mut pending_ids: Vec<&str> = before
+            .last()
+            .and_then(|message| match message {
+                Message::Assistant(assistant) => {
+                    assistant.assistant_response_message.tool_uses.as_ref()
+                }
+                Message::User(_) => None,
+            })
+            .into_iter()
+            .flatten()
+            .map(|tool_use| tool_use.tool_use_id.as_str())
+            .collect();
+        tool_results.retain(|result| {
+            let Some(position) = pending_ids
+                .iter()
+                .position(|tool_use_id| *tool_use_id == result.tool_use_id)
+            else {
+                tracing::warn!(
+                    tool_use_id = %result.tool_use_id,
+                    "跳过历史孤立或重复的 tool_result：紧邻的 assistant 消息中没有对应 tool_use"
+                );
+                return false;
+            };
+            pending_ids.swap_remove(position);
+            true
+        });
     }
 }
 
@@ -1304,6 +1445,41 @@ fn map_tool_name(name: &str, tool_name_map: &mut HashMap<String, String>) -> Str
     short
 }
 
+/// Kiro 接受的 tool_use ID 最大长度
+const TOOL_USE_ID_MAX_LEN: usize = 64;
+
+/// 判断 tool_use ID 是否需要映射；返回原因（仅用于日志），`None` 表示本身合法。
+/// Kiro 只接受长度 1–64、字符集 `[A-Za-z0-9_-]` 的 ID；从其它供应商切过来的
+/// 会话历史里常带 `call.xxx`、`fc:xxx` 或超长 ID。
+fn tool_use_id_mapping_reason(id: &str) -> Option<&'static str> {
+    if id.is_empty() {
+        Some("empty")
+    } else if id.len() > TOOL_USE_ID_MAX_LEN {
+        Some("too_long")
+    } else if !id
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        Some("invalid_characters")
+    } else {
+        None
+    }
+}
+
+/// 把客户端的 tool_use ID 映射为 Kiro 兼容格式。合法 ID 原样返回；否则得到
+/// `toolu_` + SHA-256 前 58 位十六进制。映射是确定性的，`tool_use.id` 与
+/// `tool_result.tool_use_id` 两侧各自映射后仍然相等，响应侧不需要反向映射。
+pub(crate) fn map_tool_use_id_for_kiro(id: String) -> String {
+    if tool_use_id_mapping_reason(&id).is_none() {
+        return id;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(id.as_bytes());
+    let digest = format!("{:x}", hasher.finalize());
+    format!("toolu_{}", &digest[..TOOL_USE_ID_MAX_LEN - "toolu_".len()])
+}
+
 /// 转换工具定义
 /// Claude Code 内置工具名 → Kiro 内置工具名。
 fn claude_code_tool_name_to_kiro(name: &str) -> Option<&'static str> {
@@ -1340,6 +1516,21 @@ fn map_client_tool_name_to_kiro(
         return kiro_name.to_string();
     }
     map_tool_name(name, tool_name_map)
+}
+
+/// 与 [`map_client_tool_name_to_kiro`] 同一套出站映射规则，但不登记映射表。
+/// 用于 `tool_reference` 这类「引用已声明工具」的场景：映射表由工具定义负责登记。
+fn mapped_tool_name(name: &str, mode: ToolCompatibilityMode) -> String {
+    if is_claude_code_mode(mode)
+        && let Some(kiro_name) = claude_code_tool_name_to_kiro(name)
+    {
+        return kiro_name.to_string();
+    }
+    if name.len() > TOOL_NAME_MAX_LEN {
+        shorten_tool_name(name)
+    } else {
+        name.to_string()
+    }
 }
 
 fn optional_number(value: &serde_json::Value) -> Option<i64> {
@@ -1940,7 +2131,7 @@ fn build_history(
         } else if msg.role == "assistant" {
             // 先处理累积的 user 消息
             if !user_buffer.is_empty() {
-                let merged_user = merge_user_messages(&user_buffer, model_id, &mut image_dedup)?;
+                let merged_user = merge_user_messages(&user_buffer, model_id, &mut image_dedup, mode)?;
                 history.push(Message::User(merged_user));
                 user_buffer.clear();
             }
@@ -1957,7 +2148,7 @@ fn build_history(
 
     // 处理结尾的孤立 user 消息
     if !user_buffer.is_empty() {
-        let merged_user = merge_user_messages(&user_buffer, model_id, &mut image_dedup)?;
+        let merged_user = merge_user_messages(&user_buffer, model_id, &mut image_dedup, mode)?;
         history.push(Message::User(merged_user));
 
         // 自动配对一个 "OK" 的 assistant 响应
@@ -1973,6 +2164,7 @@ fn merge_user_messages(
     messages: &[&super::types::Message],
     model_id: &str,
     dedup: &mut std::collections::HashSet<String>,
+    mode: ToolCompatibilityMode,
 ) -> Result<HistoryUserMessage, ConversionError> {
     let mut content_parts = Vec::new();
     let mut all_images = Vec::new();
@@ -1980,7 +2172,7 @@ fn merge_user_messages(
 
     for msg in messages {
         let (text, images, tool_results) =
-            process_message_content_dedup(&msg.content, Some(dedup))?;
+            process_message_content_dedup(&msg.content, Some(dedup), None, mode)?;
         if !text.is_empty() {
             content_parts.push(text);
         }
@@ -2166,8 +2358,21 @@ fn convert_assistant_message(
                                 let mapped_name =
                                     map_client_tool_name_to_kiro(&name, tool_name_map, mode);
                                 let input = map_tool_input_to_kiro(&name, input, mode)?;
-                                tool_uses
-                                    .push(ToolUseEntry::new(id, mapped_name).with_input(input));
+                                let original_length = id.len();
+                                let mapping_reason = tool_use_id_mapping_reason(&id);
+                                let tool_use_id = map_tool_use_id_for_kiro(id);
+                                if let Some(reason) = mapping_reason {
+                                    // 不记原始 ID：它来自客户端，可能很长或含任意字符。
+                                    tracing::info!(
+                                        original_length,
+                                        mapped_tool_use_id = %tool_use_id,
+                                        reason,
+                                        "历史 tool_use ID 已映射为 Kiro 兼容格式"
+                                    );
+                                }
+                                tool_uses.push(
+                                    ToolUseEntry::new(tool_use_id, mapped_name).with_input(input),
+                                );
                             }
                         }
                         _ => {}
@@ -4810,5 +5015,524 @@ mod reasoning_extraction_regression_tests {
         let req = thinking_request("claude-opus-5.5", "disabled", Some("high"));
         assert!(build_additional_model_request_fields(&req, "claude-opus-5.5").is_none());
         assert!(generate_thinking_prefix(&req, "claude-opus-5.5").is_none());
+    }
+}
+
+#[cfg(test)]
+mod tool_id_and_reference_tests {
+    use super::*;
+
+    fn request(value: serde_json::Value) -> MessagesRequest {
+        serde_json::from_value(value).expect("请求应能反序列化")
+    }
+
+    fn history_tool_use_ids(result: &ConversionResult) -> Vec<String> {
+        result
+            .conversation_state
+            .history
+            .iter()
+            .filter_map(|message| match message {
+                Message::Assistant(assistant) => {
+                    assistant.assistant_response_message.tool_uses.as_ref()
+                }
+                Message::User(_) => None,
+            })
+            .flatten()
+            .map(|tool_use| tool_use.tool_use_id.clone())
+            .collect()
+    }
+
+    fn history_tool_result_ids(result: &ConversionResult) -> Vec<String> {
+        result
+            .conversation_state
+            .history
+            .iter()
+            .filter_map(|message| match message {
+                Message::User(user) => Some(
+                    &user
+                        .user_input_message
+                        .user_input_message_context
+                        .tool_results,
+                ),
+                Message::Assistant(_) => None,
+            })
+            .flatten()
+            .map(|tool_result| tool_result.tool_use_id.clone())
+            .collect()
+    }
+
+    fn current_tool_results(result: &ConversionResult) -> &Vec<ToolResult> {
+        &result
+            .conversation_state
+            .current_message
+            .user_input_message
+            .user_input_message_context
+            .tool_results
+    }
+
+    fn is_kiro_compatible_id(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    }
+
+    // ---- tool_use ID 映射 ----
+
+    #[test]
+    fn valid_tool_use_ids_are_kept_verbatim() {
+        for id in ["toolu_01ABCdef", "call-valid_123", &"x".repeat(64)] {
+            assert_eq!(map_tool_use_id_for_kiro(id.to_string()), id);
+        }
+    }
+
+    #[test]
+    fn invalid_tool_use_ids_map_to_stable_kiro_compatible_ids() {
+        for id in ["", "call.with.dot", "fc:abc|def", "工具调用1", &"x".repeat(65)] {
+            let mapped = map_tool_use_id_for_kiro(id.to_string());
+            assert!(mapped.starts_with("toolu_"), "{id:?} -> {mapped}");
+            assert_eq!(mapped.len(), 64, "{id:?} -> {mapped}");
+            assert!(is_kiro_compatible_id(&mapped), "{id:?} -> {mapped}");
+            // 确定性：同一输入永远得到同一输出
+            assert_eq!(mapped, map_tool_use_id_for_kiro(id.to_string()));
+        }
+        // 不同的非法 ID 不能撞到一起
+        assert_ne!(
+            map_tool_use_id_for_kiro("call.one".to_string()),
+            map_tool_use_id_for_kiro("call:one".to_string())
+        );
+    }
+
+    #[test]
+    fn tool_use_id_mapping_reason_classification() {
+        assert_eq!(tool_use_id_mapping_reason(""), Some("empty"));
+        assert_eq!(
+            tool_use_id_mapping_reason(&"x".repeat(65)),
+            Some("too_long")
+        );
+        assert_eq!(
+            tool_use_id_mapping_reason("call.with.dot"),
+            Some("invalid_characters")
+        );
+        assert_eq!(tool_use_id_mapping_reason("call-valid_123"), None);
+    }
+
+    #[test]
+    fn invalid_ids_stay_paired_across_history_and_current_message() {
+        // 历史一轮 + 当前一轮都用非法 ID：两侧各自映射后仍要配对，且都符合 Kiro 格式。
+        let req = request(serde_json::json!({
+            "model": "claude-sonnet-4.5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "start"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "call.history:1", "name": "lookup", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "call.history:1", "content": "h"}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "call.current:2", "name": "lookup", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "call.current:2", "content": "c"}
+                ]}
+            ],
+            "tools": [{"name": "lookup", "description": "Look up",
+                       "input_schema": {"type": "object", "properties": {}}}]
+        }));
+
+        let result = convert_request_with_mode(&req, ToolCompatibilityMode::Raw).unwrap();
+
+        let history_id = map_tool_use_id_for_kiro("call.history:1".to_string());
+        let current_id = map_tool_use_id_for_kiro("call.current:2".to_string());
+        assert_eq!(
+            history_tool_use_ids(&result),
+            vec![history_id.clone(), current_id.clone()]
+        );
+        assert_eq!(history_tool_result_ids(&result), vec![history_id]);
+        let current = current_tool_results(&result);
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].tool_use_id, current_id);
+
+        let wire = serde_json::to_string(&result.conversation_state).unwrap();
+        assert!(!wire.contains("call.history:1"), "原始非法 ID 不得出现在上游请求里");
+        assert!(!wire.contains("call.current:2"), "原始非法 ID 不得出现在上游请求里");
+    }
+
+    // ---- 逐轮过滤历史 tool_result ----
+
+    #[test]
+    fn misplaced_historical_tool_result_is_dropped_with_its_tool_use() {
+        // tool-a 的结果没有紧跟在发起它的 assistant 之后，而是晚了一轮才出现。
+        // 全局配对会放行它；逐轮过滤必须剔除，并让落单的 tool-a 一并被清理。
+        let req = request(serde_json::json!({
+            "model": "claude-sonnet-4.5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "start"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tool-a", "name": "lookup", "input": {}}
+                ]},
+                {"role": "user", "content": "never mind, do something else"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tool-b", "name": "lookup", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tool-a", "content": "late a"},
+                    {"type": "tool_result", "tool_use_id": "tool-b", "content": "b"}
+                ]},
+                {"role": "assistant", "content": "done"},
+                {"role": "user", "content": "next"}
+            ],
+            "tools": [{"name": "lookup", "description": "Look up",
+                       "input_schema": {"type": "object", "properties": {}}}]
+        }));
+
+        let result = convert_request_with_mode(&req, ToolCompatibilityMode::Raw).unwrap();
+
+        assert_eq!(history_tool_result_ids(&result), vec!["tool-b".to_string()]);
+        assert_eq!(history_tool_use_ids(&result), vec!["tool-b".to_string()]);
+    }
+
+    #[test]
+    fn duplicate_historical_tool_result_keeps_only_the_first() {
+        let req = request(serde_json::json!({
+            "model": "claude-sonnet-4.5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "start"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tool-a", "name": "lookup", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tool-a", "content": "first"},
+                    {"type": "tool_result", "tool_use_id": "tool-a", "content": "second"}
+                ]},
+                {"role": "assistant", "content": "done"},
+                {"role": "user", "content": "next"}
+            ],
+            "tools": [{"name": "lookup", "description": "Look up",
+                       "input_schema": {"type": "object", "properties": {}}}]
+        }));
+
+        let result = convert_request_with_mode(&req, ToolCompatibilityMode::Raw).unwrap();
+
+        assert_eq!(history_tool_result_ids(&result), vec!["tool-a".to_string()]);
+        let kept = result
+            .conversation_state
+            .history
+            .iter()
+            .find_map(|message| match message {
+                Message::User(user) => user
+                    .user_input_message
+                    .user_input_message_context
+                    .tool_results
+                    .first(),
+                Message::Assistant(_) => None,
+            })
+            .unwrap();
+        assert_eq!(kept.content[0]["text"], "first");
+    }
+
+    #[test]
+    fn well_formed_multi_round_tool_history_is_untouched() {
+        let req = request(serde_json::json!({
+            "model": "claude-sonnet-4.5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "start"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tool-a", "name": "lookup", "input": {}},
+                    {"type": "tool_use", "id": "tool-b", "name": "lookup", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tool-b", "content": "b"},
+                    {"type": "tool_result", "tool_use_id": "tool-a", "content": "a"}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tool-c", "name": "lookup", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tool-c", "content": "c"}
+                ]}
+            ],
+            "tools": [{"name": "lookup", "description": "Look up",
+                       "input_schema": {"type": "object", "properties": {}}}]
+        }));
+
+        let result = convert_request_with_mode(&req, ToolCompatibilityMode::Raw).unwrap();
+
+        assert_eq!(
+            history_tool_use_ids(&result),
+            vec!["tool-a".to_string(), "tool-b".to_string(), "tool-c".to_string()]
+        );
+        // 并行工具结果的顺序可以与 tool_use 不同
+        assert_eq!(
+            history_tool_result_ids(&result),
+            vec!["tool-b".to_string(), "tool-a".to_string()]
+        );
+        assert_eq!(current_tool_results(&result).len(), 1);
+        assert_eq!(current_tool_results(&result)[0].tool_use_id, "tool-c");
+    }
+
+    // ---- tool_reference 透传 ----
+
+    fn tool_search_request(
+        current_content: serde_json::Value,
+        tools: serde_json::Value,
+    ) -> MessagesRequest {
+        request(serde_json::json!({
+            "model": "claude-sonnet-4.5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "find a tool"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tool-search-1", "name": "ToolSearch",
+                     "input": {"query": "target"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tool-search-1",
+                     "content": current_content}
+                ]}
+            ],
+            "tools": tools
+        }))
+    }
+
+    fn tool_def(name: &str) -> serde_json::Value {
+        serde_json::json!({"name": name, "description": "A tool",
+                           "input_schema": {"type": "object", "properties": {}}})
+    }
+
+    #[test]
+    fn tool_reference_is_passed_through_with_mapped_tool_name() {
+        // 超长工具名会被缩短；引用里的名字必须与工具定义里发给上游的名字一致。
+        let long_tool_name = format!("mcp__server__{}", "x".repeat(70));
+        let req = tool_search_request(
+            serde_json::json!([{"type": "tool_reference", "tool_name": long_tool_name}]),
+            serde_json::json!([tool_def("ToolSearch"), tool_def(&long_tool_name)]),
+        );
+
+        let result = convert_request(&req).unwrap();
+
+        let mapped_name = result
+            .tool_name_map
+            .iter()
+            .find_map(|(mapped, original)| (original == &long_tool_name).then_some(mapped))
+            .expect("超长工具名应登记映射")
+            .clone();
+        let tool_results = current_tool_results(&result);
+        assert_eq!(tool_results.len(), 1);
+        assert_eq!(
+            tool_results[0].content,
+            vec![serde_json::Map::from_iter([
+                ("type".to_string(), serde_json::json!("tool_reference")),
+                ("tool_name".to_string(), serde_json::json!(mapped_name)),
+            ])]
+        );
+        // 上游请求里的工具定义用的也是同一个名字
+        let context = &result
+            .conversation_state
+            .current_message
+            .user_input_message
+            .user_input_message_context;
+        assert!(
+            context
+                .tools
+                .iter()
+                .any(|tool| tool.tool_specification.name == mapped_name)
+        );
+    }
+
+    #[test]
+    fn tool_reference_keeps_block_order_with_surrounding_text() {
+        let req = tool_search_request(
+            serde_json::json!([
+                {"type": "text", "text": "before 1"},
+                {"type": "text", "text": "before 2"},
+                {"type": "tool_reference", "tool_name": "alpha"},
+                {"type": "tool_reference", "tool_name": "beta"},
+                {"type": "text", "text": "after"}
+            ]),
+            serde_json::json!([tool_def("ToolSearch"), tool_def("alpha"), tool_def("beta")]),
+        );
+
+        let result = convert_request(&req).unwrap();
+
+        let content = &current_tool_results(&result)[0].content;
+        assert_eq!(
+            serde_json::to_value(content).unwrap(),
+            serde_json::json!([
+                {"text": "before 1\nbefore 2"},
+                {"type": "tool_reference", "tool_name": "alpha"},
+                {"type": "tool_reference", "tool_name": "beta"},
+                {"text": "after"}
+            ])
+        );
+    }
+
+    #[test]
+    fn tool_reference_to_claude_code_builtin_follows_the_builtin_mapping() {
+        // ClaudeCode 模式下 Read 的工具定义以 read_file 发给上游，引用也要跟着改名。
+        let req = tool_search_request(
+            serde_json::json!([{"type": "tool_reference", "tool_name": "Read"}]),
+            serde_json::json!([tool_def("ToolSearch"), tool_def("Read")]),
+        );
+
+        let result = convert_request_with_mode(&req, ToolCompatibilityMode::ClaudeCode).unwrap();
+        assert_eq!(
+            current_tool_results(&result)[0].content[0]["tool_name"],
+            "read_file"
+        );
+
+        let result = convert_request_with_mode(&req, ToolCompatibilityMode::Raw).unwrap();
+        assert_eq!(
+            current_tool_results(&result)[0].content[0]["tool_name"],
+            "Read"
+        );
+    }
+
+    #[test]
+    fn current_tool_reference_without_tool_definition_is_rejected() {
+        let req = tool_search_request(
+            serde_json::json!([{"type": "tool_reference", "tool_name": "missing_tool"}]),
+            serde_json::json!([tool_def("ToolSearch")]),
+        );
+
+        match convert_request(&req) {
+            Err(ConversionError::UnsupportedToolMapping(reason)) => {
+                assert!(reason.contains("missing_tool"), "{reason}");
+            }
+            other => panic!("应返回 UnsupportedToolMapping，实际: {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[test]
+    fn tool_reference_without_tool_name_is_rejected() {
+        for bad in [
+            serde_json::json!([{"type": "tool_reference"}]),
+            serde_json::json!([{"type": "tool_reference", "tool_name": ""}]),
+        ] {
+            let req = tool_search_request(bad, serde_json::json!([tool_def("ToolSearch")]));
+            assert!(matches!(
+                convert_request(&req),
+                Err(ConversionError::UnsupportedToolMapping(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn historical_tool_reference_replays_without_tool_definition() {
+        // 引用已经进入历史，而当前请求不再带那个工具（/compact 不带 tools，或 MCP 工具被卸载）：
+        // 不能因此把整个会话锁死成 400。
+        let req = request(serde_json::json!({
+            "model": "claude-sonnet-4.5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "find a tool"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tool-search-1", "name": "ToolSearch",
+                     "input": {"query": "target"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tool-search-1", "content": [
+                        {"type": "tool_reference", "tool_name": "unloaded_tool"}
+                    ]}
+                ]},
+                {"role": "assistant", "content": "found it"},
+                {"role": "user", "content": "summarize the conversation"}
+            ]
+        }));
+
+        let result = convert_request(&req).expect("历史里的 tool_reference 不应导致 400");
+
+        let kept = result
+            .conversation_state
+            .history
+            .iter()
+            .find_map(|message| match message {
+                Message::User(user) => user
+                    .user_input_message
+                    .user_input_message_context
+                    .tool_results
+                    .first(),
+                Message::Assistant(_) => None,
+            })
+            .expect("历史 tool_result 应保留");
+        assert_eq!(
+            serde_json::to_value(&kept.content).unwrap(),
+            serde_json::json!([{"type": "tool_reference", "tool_name": "unloaded_tool"}])
+        );
+    }
+
+    #[test]
+    fn plain_tool_result_shapes_are_unchanged() {
+        // 回归：没有 tool_reference 时输出必须与改造前一致——始终是单个 {"text": ..} 块。
+        let cases = [
+            (serde_json::json!("plain string"), "plain string"),
+            (
+                serde_json::json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]),
+                "a\nb",
+            ),
+            (serde_json::json!([]), ""),
+            // 不认识的块类型仍然被忽略
+            (
+                serde_json::json!([{"type": "text", "text": "kept"}, {"type": "mystery", "x": 1}]),
+                "kept",
+            ),
+        ];
+        for (content, expected) in cases {
+            let req = tool_search_request(content.clone(), serde_json::json!([tool_def("ToolSearch")]));
+            let result = convert_request(&req).unwrap();
+            assert_eq!(
+                serde_json::to_value(&current_tool_results(&result)[0].content).unwrap(),
+                serde_json::json!([{"text": expected}]),
+                "content = {content}"
+            );
+        }
+
+        // content 缺失
+        let req = request(serde_json::json!({
+            "model": "claude-sonnet-4.5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "ToolSearch", "input": {}}
+                ]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1"}]}
+            ],
+            "tools": [tool_def("ToolSearch")]
+        }));
+        let result = convert_request(&req).unwrap();
+        assert_eq!(
+            serde_json::to_value(&current_tool_results(&result)[0].content).unwrap(),
+            serde_json::json!([{"text": ""}])
+        );
+    }
+
+    #[test]
+    fn error_tool_result_keeps_error_status() {
+        let req = request(serde_json::json!({
+            "model": "claude-sonnet-4.5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "ToolSearch", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "boom", "is_error": true}
+                ]}
+            ],
+            "tools": [tool_def("ToolSearch")]
+        }));
+        let result = convert_request(&req).unwrap();
+        let tool_result = &current_tool_results(&result)[0];
+        assert!(tool_result.is_error);
+        assert_eq!(tool_result.status.as_deref(), Some("error"));
+        assert_eq!(tool_result.content[0]["text"], "boom");
     }
 }
