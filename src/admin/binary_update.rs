@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::admin::error::AdminServiceError;
+use crate::http_client::ProxyConfig;
 
 /// 单个下载体的最大字节数，避免 GitHub 异常返回时占满磁盘。
 /// kiro-rs musl 二进制实测 < 50 MB，留 200 MB 上限足够覆盖未来增长。
@@ -88,15 +89,12 @@ fn archive_filename(version: &str) -> Result<String, AdminServiceError> {
 
 /// 下载并校验某个 release 版本的二进制压缩包，把内部的 `kiro-rs` 提取到 `dest`。
 ///
-/// `proxy` 为 `Some` 时所有 HTTP 请求走该代理（与项目其它出站路径一致）。
-/// 下载并校验某个 release 版本的二进制压缩包，把内部的 `kiro-rs` 提取到 `dest`。
-///
-/// `proxy` 为 `Some` 时所有 HTTP 请求走该代理（与项目其它出站路径一致）。
+/// `proxy` 为 `Some` 时所有 HTTP 请求走该代理（含用户名和密码，与项目其它出站路径一致）。
 /// `github_token` 不为空时给所有请求带上 `Authorization: Bearer <token>`，
 /// 把 GitHub API 限流从匿名 60/h 提升到认证 5000/h。
 pub async fn download_release_binary(
     version: &str,
-    proxy: Option<&str>,
+    proxy: Option<&ProxyConfig>,
     github_token: Option<&str>,
     dest: &Path,
 ) -> Result<(), AdminServiceError> {
@@ -155,16 +153,17 @@ pub async fn download_release_binary(
     Ok(())
 }
 
-pub(super) fn build_http_client(proxy: Option<&str>) -> Result<reqwest::Client, AdminServiceError> {
+pub(super) fn build_http_client(
+    proxy: Option<&ProxyConfig>,
+) -> Result<reqwest::Client, AdminServiceError> {
     let mut builder = reqwest::Client::builder()
         .user_agent("kiro-rs-updater")
         .timeout(std::time::Duration::from_secs(180));
-    if let Some(url) = proxy.and_then(|u| {
-        let s = u.trim();
-        if s.is_empty() { None } else { Some(s) }
-    }) {
-        let proxy = reqwest::Proxy::all(url)
-            .map_err(|e| AdminServiceError::InternalError(format!("代理配置无效: {}", e)))?;
+    // 与通用客户端共用：取首个非 direct 候选，用户名和密码做百分号转义
+    if let Some(config) = proxy
+        && let Some(proxy) = crate::http_client::build_proxy(config)
+            .map_err(|e| AdminServiceError::InternalError(format!("代理配置无效: {}", e)))?
+    {
         builder = builder.proxy(proxy);
     }
     builder
@@ -456,4 +455,62 @@ pub fn schedule_self_exit(delay: std::time::Duration) {
         let _ = std::io::stdout().flush();
         std::process::exit(0);
     });
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// 更新器的客户端也要带上代理认证，且 `%` 原样保留。
+    #[tokio::test]
+    async fn updater_client_sends_escaped_proxy_credentials() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let mut buf = [0; 1024];
+                    let count = socket.read(&mut buf).await.unwrap();
+                    assert!(count > 0, "connection closed before complete headers");
+                    request.extend_from_slice(&buf[..count]);
+                }
+                socket
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                String::from_utf8(request).unwrap()
+            },
+        ));
+        let proxy = ProxyConfig::new(format!("http://{addr}")).with_auth("up%3Adater", "p%40ss");
+        build_http_client(Some(&proxy))
+            .unwrap()
+            .get("https://example.invalid/")
+            .send()
+            .await
+            .expect_err("fixture refuses the tunnel");
+        let request = server.await.unwrap().expect("proxy fixture timed out");
+
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let value = request
+            .lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case("proxy-authorization")
+                    .then(|| value.trim().to_string())
+            })
+            .expect("updater must send Proxy-Authorization");
+        let decoded = STANDARD.decode(value.strip_prefix("Basic ").unwrap()).unwrap();
+        assert_eq!(String::from_utf8(decoded).unwrap(), "up%3Adater:p%40ss");
+    }
+
+    #[test]
+    fn updater_client_treats_direct_as_no_proxy() {
+        let proxy = ProxyConfig::new("direct");
+        assert!(build_http_client(Some(&proxy)).is_ok());
+    }
 }

@@ -180,11 +180,23 @@ impl RequestTracer {
         }
     }
 
-    /// 标记首个上游 chunk 到达（幂等，仅记录第一次）
+    /// 标记首个可发送的内容到达（幂等，仅记录第一次）
     pub fn mark_first_token(&self) {
         let mut slot = self.first_token_at.lock();
         if slot.is_none() {
             *slot = Some(Instant::now());
+        }
+    }
+
+    /// 本批 SSE 事件里有实际内容（非空 text / thinking / 工具参数，或工具块开始）时
+    /// 标记首字时间。上游的 metadata、contextUsage、metering 等元数据帧不计入，
+    /// 否则首字耗时只反映上游开始回包的时间。
+    pub(crate) fn mark_first_content(&self, events: &[SseEvent]) {
+        if self.first_token_at.lock().is_some() {
+            return;
+        }
+        if events.iter().any(sse_event_has_content) {
+            self.mark_first_token();
         }
     }
 
@@ -893,6 +905,10 @@ pub async fn post_messages(
                     "invalid_request_error",
                     format!("工具映射不支持: {}", reason),
                 ),
+                ConversionError::InvalidMessageSequence(reason) => (
+                    "invalid_request_error",
+                    format!("消息序列无效: {}", reason),
+                ),
             };
             tracing::warn!("请求转换失败: {}", e);
             hook.record(0, 0, 0, 0, 0, 0.0, "error");
@@ -1102,6 +1118,28 @@ async fn handle_stream_request(
 const PING_INTERVAL_SECS: u64 = 25;
 
 /// 创建 ping 事件的 SSE 字符串
+/// SSE 事件是否携带实际内容：工具块开始，或非空的 text / thinking / 工具参数增量。
+fn sse_event_has_content(event: &SseEvent) -> bool {
+    match event.event.as_str() {
+        "content_block_start" => {
+            event
+                .data
+                .pointer("/content_block/type")
+                .and_then(serde_json::Value::as_str)
+                == Some("tool_use")
+        }
+        "content_block_delta" => ["text", "thinking", "partial_json"].iter().any(|field| {
+            event
+                .data
+                .get("delta")
+                .and_then(|delta| delta.get(*field))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| !value.is_empty())
+        }),
+        _ => false,
+    }
+}
+
 fn create_ping_sse() -> Bytes {
     Bytes::from("event: ping\ndata: {\"type\": \"ping\"}\n\n")
 }
@@ -1138,7 +1176,6 @@ fn create_sse_stream(
                 chunk_result = body_stream.next() => {
                     match chunk_result {
                         Some(Ok(chunk)) => {
-                            tracer.mark_first_token();
                             sent_bytes += chunk.len() as u64;
                             // 解码事件
                             if let Err(e) = decoder.feed(&chunk) {
@@ -1159,6 +1196,7 @@ fn create_sse_stream(
                                     }
                                 }
                             }
+                            tracer.mark_first_content(&events);
 
                             // 转换为 SSE 字节流
                             let bytes: Vec<Result<Bytes, Infallible>> = events
@@ -1191,6 +1229,7 @@ fn create_sse_stream(
                             // 流结束，发送最终事件（generate_final_events 内部会 finish()
                             // 累积器，据此判定是否有半截 / 非法工具调用 JSON）。
                             let final_events = ctx.generate_final_events();
+                            tracer.mark_first_content(&final_events);
                             if let Some(message) = ctx.tool_stream_refusal_message() {
                                 // 拒答打断了参数已逐片转发的工具调用：以 error 结束，不记成功。
                                 record_stream_usage(&hook, &ctx, credential_id, "error");
@@ -1361,11 +1400,41 @@ async fn handle_non_stream_request(
         }
     };
 
-    // 解析事件流
-    let mut decoder = EventStreamDecoder::new();
-    if let Err(e) = decoder.feed(&body_bytes) {
-        tracing::warn!("缓冲区溢出: {}", e);
-    }
+    // 解析事件流：按块边喂边解，整体大小不受 16MB 解码缓冲限制。
+    // 单帧超限、解码器连续出错停止、或末尾是半截帧时，响应不完整，直接报错，
+    // 不把已解出的部分当作正常完成返回。
+    let frames = match EventStreamDecoder::decode_complete(&body_bytes).and_then(|frames| {
+        match frames.last() {
+            Some(Err(crate::kiro::parser::error::ParseError::Incomplete { available, .. })) => {
+                Err(crate::kiro::parser::error::ParseError::Incomplete {
+                    needed: 0,
+                    available: *available,
+                })
+            }
+            _ => Ok(frames),
+        }
+    }) {
+        Ok(frames) => frames,
+        Err(e) => {
+            tracing::error!(body_len = body_bytes.len(), "非流式响应解码失败: {}", e);
+            hook.record(credential_id, input_tokens, 0, 0, 0, 0.0, "error");
+            tracer.finalize(
+                "interrupted",
+                Some(outcome::STREAM_INTERRUPTED),
+                Some(&e.to_string()),
+                None,
+                TraceUsage::zero(),
+            );
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(ErrorResponse::new(
+                    "api_error",
+                    format!("上游响应不完整，解码失败: {}", e),
+                )),
+            )
+                .into_response();
+        }
+    };
 
     let mut text_content = String::new();
     let mut native_thinking = String::new();
@@ -1387,7 +1456,7 @@ async fn handle_non_stream_request(
     let mut tool_accumulator = super::stream::ToolJsonAccumulator::new();
     let mut tool_json_error: Option<super::stream::ToolJsonAccumulatorError> = None;
 
-    for result in decoder.decode_iter() {
+    for result in frames {
         match result {
             Ok(frame) => {
                 if let Ok(event) = Event::from_frame(frame) {
@@ -1424,6 +1493,9 @@ async fn handle_non_stream_request(
                                     stop_reason = ?metadata.stop_reason,
                                     "收到 Kiro metadataEvent"
                                 );
+                                if let Some(reason) = metadata.native_truncation_stop_reason() {
+                                    stop_reason = reason.to_string();
+                                }
                             }
                         }
                         Event::ToolUse(tool_use) => {
@@ -1913,6 +1985,10 @@ pub async fn post_messages_cc(
                 ConversionError::UnsupportedToolMapping(reason) => (
                     "invalid_request_error",
                     format!("工具映射不支持: {}", reason),
+                ),
+                ConversionError::InvalidMessageSequence(reason) => (
+                    "invalid_request_error",
+                    format!("消息序列无效: {}", reason),
                 ),
             };
             tracing::warn!("请求转换失败: {}", e);
@@ -2540,5 +2616,34 @@ mod tests {
         .unwrap();
         let stats = count_image_budget(&req);
         assert_eq!(stats.count, 0);
+    }
+
+    #[test]
+    fn first_content_ignores_metadata_only_events() {
+        let ev = |name: &str, data: serde_json::Value| SseEvent {
+            event: name.to_string(),
+            data,
+        };
+        assert!(!sse_event_has_content(&ev("message_start", json!({}))));
+        assert!(!sse_event_has_content(&ev(
+            "content_block_start",
+            json!({"content_block": {"type": "text", "text": ""}})
+        )));
+        assert!(!sse_event_has_content(&ev(
+            "content_block_delta",
+            json!({"delta": {"type": "text_delta", "text": ""}})
+        )));
+        assert!(sse_event_has_content(&ev(
+            "content_block_delta",
+            json!({"delta": {"type": "text_delta", "text": "hi"}})
+        )));
+        assert!(sse_event_has_content(&ev(
+            "content_block_delta",
+            json!({"delta": {"type": "thinking_delta", "thinking": "x"}})
+        )));
+        assert!(sse_event_has_content(&ev(
+            "content_block_start",
+            json!({"content_block": {"type": "tool_use"}})
+        )));
     }
 }

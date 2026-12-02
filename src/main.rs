@@ -67,18 +67,7 @@ async fn main() {
 
     // 检查 KIRO_API_KEY 环境变量，自动创建 API Key 凭据
     if let Ok(kiro_api_key) = std::env::var("KIRO_API_KEY") {
-        if kiro_api_key.is_empty() {
-            tracing::warn!("KIRO_API_KEY 环境变量已设置但为空，视为未配置");
-        } else {
-            tracing::info!("检测到 KIRO_API_KEY 环境变量，添加 API Key 凭据（最高优先级）");
-            let api_key_cred = KiroCredentials {
-                kiro_api_key: Some(kiro_api_key),
-                auth_method: Some("api_key".to_string()),
-                priority: 0,
-                ..Default::default()
-            };
-            credentials_list.insert(0, api_key_cred);
-        }
+        merge_environment_api_key(&mut credentials_list, kiro_api_key);
     }
 
     tracing::info!("已加载 {} 个凭据配置", credentials_list.len());
@@ -490,6 +479,87 @@ fn ensure_config_files(config_path: &str, credentials_path: &str) {
                 cred_p.display()
             );
         }
+    }
+}
+
+/// 把 `KIRO_API_KEY` 环境变量合并进凭据列表。
+///
+/// 新建的凭据会在 `MultiTokenManager::new` 中分配 ID 并写回凭据文件，所以下次启动时
+/// 文件里已有同一个 Key。这里按 Key 去重，已存在则沿用原记录（含优先级、分组、禁用等
+/// 配置），避免每次重启都追加一条副本。
+fn merge_environment_api_key(credentials: &mut Vec<KiroCredentials>, api_key: String) {
+    let api_key = api_key.trim().to_string();
+    if api_key.is_empty() {
+        tracing::warn!("KIRO_API_KEY 环境变量已设置但为空，视为未配置");
+        return;
+    }
+    if credentials
+        .iter()
+        .any(|c| c.kiro_api_key.as_deref().map(str::trim) == Some(api_key.as_str()))
+    {
+        tracing::info!("KIRO_API_KEY 已存在于凭据文件，沿用原记录及其配置");
+        return;
+    }
+    tracing::info!("检测到新的 KIRO_API_KEY，添加 API Key 凭据（最高优先级）");
+    credentials.insert(
+        0,
+        KiroCredentials {
+            kiro_api_key: Some(api_key),
+            auth_method: Some("api_key".to_string()),
+            priority: 0,
+            ..Default::default()
+        },
+    );
+}
+
+#[cfg(test)]
+mod env_api_key_tests {
+    use super::*;
+
+    const KEY: &str = "fixture-env-api-key";
+
+    #[test]
+    fn empty_key_is_ignored() {
+        for key in ["", " \t\n"] {
+            let mut list = Vec::new();
+            merge_environment_api_key(&mut list, key.into());
+            assert!(list.is_empty());
+        }
+    }
+
+    #[test]
+    fn existing_key_keeps_original_record() {
+        let original: KiroCredentials = serde_json::from_value(serde_json::json!({
+            "id": 7,
+            "kiroApiKey": KEY,
+            "priority": 5,
+            "disabled": true
+        }))
+        .unwrap();
+        let expected = serde_json::to_value(&original).unwrap();
+        let mut list = vec![original];
+        merge_environment_api_key(&mut list, format!(" {KEY} "));
+        assert_eq!(list.len(), 1);
+        assert_eq!(serde_json::to_value(&list[0]).unwrap(), expected);
+    }
+
+    #[test]
+    fn restart_does_not_grow_credentials_file() {
+        let dir = std::env::temp_dir().join(format!("kiro-env-key-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("credentials.json");
+        std::fs::write(&path, "[]").unwrap();
+        let mut counts = Vec::new();
+        for _ in 0..4 {
+            let mut list = CredentialsConfig::load(&path).unwrap().into_sorted_credentials();
+            merge_environment_api_key(&mut list, KEY.into());
+            let manager =
+                MultiTokenManager::new(Config::default(), list, None, Some(path.clone()), true)
+                    .unwrap();
+            counts.push(manager.snapshot().entries.len());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(counts, vec![1, 1, 1, 1]);
     }
 }
 

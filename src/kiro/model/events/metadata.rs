@@ -33,6 +33,23 @@ pub struct RefusalDetails {
 }
 
 impl MetadataEvent {
+    /// 上游原生截断类结束原因对应的 Anthropic `stop_reason`。
+    ///
+    /// 只映射会改变语义的截断信号；`END_TURN` / `TOOL_USE` 等返回 `None`，
+    /// 由调用方按已有内容（工具调用等）决定。拒答由 `is_content_filtered` 单独处理。
+    pub fn native_truncation_stop_reason(&self) -> Option<&'static str> {
+        let reason = self.stop_reason.as_deref()?;
+        if reason.eq_ignore_ascii_case("MAX_TOKENS") {
+            Some("max_tokens")
+        } else if reason.eq_ignore_ascii_case("MODEL_CONTEXT_WINDOW_EXCEEDED") {
+            Some("model_context_window_exceeded")
+        } else if reason.eq_ignore_ascii_case("STOP_SEQUENCE") {
+            Some("stop_sequence")
+        } else {
+            None
+        }
+    }
+
     pub fn is_content_filtered(&self) -> bool {
         self.stop_reason
             .as_deref()

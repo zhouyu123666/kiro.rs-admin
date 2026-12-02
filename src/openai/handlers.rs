@@ -638,8 +638,13 @@ impl ChatStreamTranslator {
 
 impl AnthropicSseTranslator for ChatStreamTranslator {
     fn handle_frame(&mut self, frame: SseFrame) -> Vec<Bytes> {
-        if self.done || frame.event == "ping" {
+        if self.done {
             return Vec::new();
+        }
+        if frame.event == "ping" {
+            // 上游长时间思考或排队时只有 ping。转成 SSE 注释行保活：
+            // 客户端按规范忽略注释，不会多出 chunk，但中间代理和客户端的空闲计时会被重置。
+            return vec![Bytes::from_static(CHAT_KEEPALIVE_COMMENT)];
         }
         let data = match serde_json::from_str::<Value>(&frame.data) {
             Ok(data) => data,
@@ -1539,6 +1544,9 @@ fn save_response(id: String, response: Value, messages: Vec<OpenAIMessage>) {
     store.insert(id, StoredResponse { response, messages });
 }
 
+/// Chat Completions 流的保活注释行（SSE comment）。
+const CHAT_KEEPALIVE_COMMENT: &[u8] = b": ping\n\n";
+
 fn chat_data_sse(value: Value) -> Bytes {
     Bytes::from(format!(
         "data: {}\n\n",
@@ -1575,6 +1583,42 @@ mod tests {
         AnthropicSseTranslator, ChatStreamTranslator, HeaderMap, ResponsesResponseConfig,
         ResponsesStreamMeta, ResponsesStreamTranslator, SseFrameParser, resolve_session_metadata,
     };
+
+    #[test]
+    fn chat_stream_forwards_ping_as_sse_comment() {
+        let mut translator = ChatStreamTranslator::new("gpt-4o".to_string(), false);
+        let mut parser = SseFrameParser::default();
+        let mut out: Vec<Bytes> = Vec::new();
+        for frame in parser.push(b"event: ping\ndata: {\"type\":\"ping\"}\n\n") {
+            out.extend(translator.handle_frame(frame));
+        }
+        assert_eq!(out, vec![Bytes::from_static(b": ping\n\n")]);
+
+        // 结束后不再发送保活
+        translator.finish();
+        let mut after: Vec<Bytes> = Vec::new();
+        for frame in parser.push(b"event: ping\ndata: {\"type\":\"ping\"}\n\n") {
+            after.extend(translator.handle_frame(frame));
+        }
+        assert!(after.is_empty());
+    }
+
+    #[test]
+    fn chat_stream_ping_does_not_add_data_chunks() {
+        let sse = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+            "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+        );
+        let chunks = run_chat_translator(sse, false);
+        let contents: Vec<&str> = chunks
+            .iter()
+            .filter_map(|c| c.pointer("/choices/0/delta/content").and_then(Value::as_str))
+            .collect();
+        assert_eq!(contents, vec!["hi"]);
+    }
 
     /// 把一段 Anthropic SSE 原文喂给 ChatStreamTranslator，收集其产出的
     /// `data: {...}` 行并解析成 JSON 序列（chat completions 流不带 `event:` 行）。

@@ -64,13 +64,32 @@ struct RoundOutcome {
     tool_name_map: std::collections::HashMap<String, String>,
 }
 
-/// 提取工具调用入参里的 `query` 字段（web_search 专用便捷函数）。
+/// 把模型产出的 web_search 入参归一成一个非空查询串。
+///
+/// 兼容 Codex 类客户端的多种写法：`query` / `search_query` / `q`、`queries` 数组，
+/// 以及包在 `text` / `value` 里的对象。Kiro MCP 只接受 `arguments.query` 一个字符串。
+fn normalized_query_value(value: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => {
+            let query = s.trim();
+            (!query.is_empty()).then(|| query.to_string())
+        }
+        Value::Array(values) => values.iter().find_map(normalized_query_value),
+        Value::Object(object) => ["query", "search_query", "q", "text", "value"]
+            .iter()
+            .find_map(|key| object.get(*key).and_then(normalized_query_value)),
+        _ => None,
+    }
+}
+
+/// 提取工具调用入参里的查询串（web_search 专用便捷函数）。找不到可用值时返回空串。
 fn tool_query(tu: &CompletedToolUse) -> String {
-    tu.input
-        .get("query")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string()
+    ["query", "search_query", "q", "queries"]
+        .iter()
+        .find_map(|key| tu.input.get(*key).and_then(normalized_query_value))
+        .or_else(|| normalized_query_value(&tu.input))
+        .unwrap_or_default()
 }
 
 /// Decides whether this round should keep searching (enter the next loop round)
@@ -253,6 +272,10 @@ async fn run_round(
                 ConversionError::UnsupportedToolMapping(reason) => (
                     "invalid_request_error",
                     format!("unsupported tool mapping: {}", reason),
+                ),
+                ConversionError::InvalidMessageSequence(reason) => (
+                    "invalid_request_error",
+                    format!("invalid message sequence: {}", reason),
                 ),
             };
             hook.record(0, 0, 0, 0, 0, 0.0, "error");
@@ -1783,5 +1806,38 @@ mod tests {
         assert!(delta.data["delta"].get("stop_details").is_none());
         let body = build_json_body("claude-sonnet-4-8", content, "end_turn", None, 10, 5);
         assert!(body.get("stop_details").is_none());
+    }
+}
+
+#[cfg(test)]
+mod tool_query_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn tu_with_input(input: Value) -> CompletedToolUse {
+        CompletedToolUse {
+            id: "toolu_web_search".to_string(),
+            name: "web_search".to_string(),
+            input,
+        }
+    }
+
+    #[test]
+    fn tool_query_normalizes_supported_input_shapes() {
+        assert_eq!(tool_query(&tu_with_input(json!({"query": "  rust 2026  "}))), "rust 2026");
+        assert_eq!(tool_query(&tu_with_input(json!({"search_query": "南京演唱会"}))), "南京演唱会");
+        assert_eq!(tool_query(&tu_with_input(json!({"q": "kiro"}))), "kiro");
+        assert_eq!(tool_query(&tu_with_input(json!({"queries": ["", "上海天气"]}))), "上海天气");
+        assert_eq!(
+            tool_query(&tu_with_input(json!({"query": {"text": "Paris weather"}}))),
+            "Paris weather"
+        );
+    }
+
+    #[test]
+    fn tool_query_rejects_missing_or_non_string_input() {
+        assert_eq!(tool_query(&tu_with_input(json!({"query": "   "}))), "");
+        assert_eq!(tool_query(&tu_with_input(json!({"query": 42}))), "");
+        assert_eq!(tool_query(&tu_with_input(json!({"other": true}))), "");
     }
 }

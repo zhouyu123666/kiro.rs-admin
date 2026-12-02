@@ -215,6 +215,37 @@ impl EventStreamDecoder {
         }
     }
 
+    /// 解码一段完整的事件流响应体（非流式路径用）。
+    ///
+    /// 按块喂入、边喂边解：单帧不超过缓冲上限即可，整体大小不受
+    /// `max_buffer_size` 限制。单帧错误按原有容错策略跳过，并作为 `Err` 项返回；
+    /// 末尾残留的半截帧也作为 `Err` 项返回。单帧超过缓冲上限，或连续错误过多导致
+    /// 解码器停止时，整体返回 `Err`，调用方不应把已解出的部分当作完整响应。
+    pub fn decode_complete(body: &[u8]) -> ParseResult<Vec<ParseResult<Frame>>> {
+        const CHUNK: usize = 1024 * 1024;
+        let mut decoder = Self::new();
+        let mut out = Vec::new();
+        let mut chunks = body.chunks(CHUNK);
+        loop {
+            match decoder.decode() {
+                Ok(Some(frame)) => out.push(Ok(frame)),
+                Ok(None) => match chunks.next() {
+                    Some(chunk) => decoder.feed(chunk)?,
+                    None => break,
+                },
+                Err(e @ ParseError::TooManyErrors { .. }) => return Err(e),
+                Err(e) => out.push(Err(e)),
+            }
+        }
+        if !decoder.buffer.is_empty() {
+            out.push(Err(ParseError::Incomplete {
+                needed: 0,
+                available: decoder.buffer.len(),
+            }));
+        }
+        Ok(out)
+    }
+
     /// 创建解码迭代器
     pub fn decode_iter(&mut self) -> DecodeIter<'_> {
         DecodeIter { decoder: self }
@@ -332,5 +363,55 @@ mod tests {
 
         let result = decoder.decode();
         assert!(matches!(result, Ok(None)));
+    }
+
+    fn frame(payload: &str) -> Vec<u8> {
+        use crate::kiro::parser::crc::crc32;
+        let mut headers = Vec::new();
+        for (name, value) in [
+            (":event-type", "assistantResponseEvent"),
+            (":content-type", "application/json"),
+            (":message-type", "event"),
+        ] {
+            headers.push(name.len() as u8);
+            headers.extend_from_slice(name.as_bytes());
+            headers.push(7);
+            headers.extend_from_slice(&(value.len() as u16).to_be_bytes());
+            headers.extend_from_slice(value.as_bytes());
+        }
+        let total = PRELUDE_SIZE + headers.len() + payload.len() + 4;
+        let mut out = Vec::new();
+        out.extend_from_slice(&(total as u32).to_be_bytes());
+        out.extend_from_slice(&(headers.len() as u32).to_be_bytes());
+        out.extend_from_slice(&crc32(&out).to_be_bytes());
+        out.extend(headers);
+        out.extend_from_slice(payload.as_bytes());
+        let checksum = crc32(&out);
+        out.extend_from_slice(&checksum.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn decode_complete_handles_body_larger_than_buffer_limit() {
+        let text = "x".repeat(1024 * 1024);
+        let one = frame(&format!(r#"{{"content":"{text}"}}"#));
+        let count = DEFAULT_MAX_BUFFER_SIZE / one.len() + 2;
+        let body: Vec<u8> = std::iter::repeat_n(one, count).flatten().collect();
+        assert!(body.len() > DEFAULT_MAX_BUFFER_SIZE);
+
+        let frames = EventStreamDecoder::decode_complete(&body).unwrap();
+        assert_eq!(frames.len(), count);
+        assert!(frames.iter().all(|f| f.is_ok()));
+    }
+
+    #[test]
+    fn decode_complete_reports_truncated_tail() {
+        let mut body = frame(r#"{"content":"a"}"#);
+        let second = frame(r#"{"content":"b"}"#);
+        body.extend_from_slice(&second[..second.len() - 3]);
+        let frames = EventStreamDecoder::decode_complete(&body).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert!(frames[0].is_ok());
+        assert!(matches!(frames[1], Err(ParseError::Incomplete { .. })));
     }
 }

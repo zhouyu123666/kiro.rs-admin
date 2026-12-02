@@ -1791,6 +1791,9 @@ impl StreamContext {
                         stop_reason = ?metadata.stop_reason,
                         "收到 Kiro metadataEvent"
                     );
+                    if let Some(reason) = metadata.native_truncation_stop_reason() {
+                        self.state_manager.set_stop_reason(reason);
+                    }
                     return Vec::new();
                 }
 
@@ -2776,9 +2779,9 @@ impl StreamContext {
             self.thinking_buffer.clear();
         }
 
-        // 如果整个流中只产生了 thinking 块，没有 text 也没有 tool_use，
-        // 则设置 stop_reason 为 max_tokens（表示模型耗尽了 token 预算在思考上），
-        // 并补发一套完整的 text 事件（内容为一个空格），确保 content 数组中有 text 块
+        // 只产生了 thinking 块的一轮：终止原因以上游原生 stopReason 为准（见
+        // process_kiro_event 的 Metadata 分支）。没有截断信号时按 end_turn 正常结束，
+        // 不再伪造 max_tokens，也不补空格正文。
         let refused = self.state_manager.is_refused();
         let only_thinking = self.thinking_enabled
             && self.thinking_block_index.is_some()
@@ -2800,9 +2803,6 @@ impl StreamContext {
                 self.refresh_output_tokens();
                 events.extend(self.create_text_delta_events(&explanation));
             }
-        } else if only_thinking {
-            self.state_manager.set_stop_reason("max_tokens");
-            events.extend(self.create_text_delta_events(" "));
         }
 
         // Flush invoke 嗅探缓冲区的残留：先再嗅探一次完整块（万一最后一块就是完整 invoke），
@@ -5212,8 +5212,8 @@ mod tests {
     }
 
     #[test]
-    fn test_thinking_only_sets_max_tokens_stop_reason() {
-        // 整个流只有 thinking 块，没有 text 也没有 tool_use，stop_reason 应为 max_tokens
+    fn test_thinking_only_ends_turn_without_padding() {
+        // 只有 thinking、上游没有截断信号：按 end_turn 正常结束，不补空格正文。
         let mut ctx = StreamContext::new_with_thinking(
             "test-model",
             1,
@@ -5221,55 +5221,64 @@ mod tests {
             HashMap::new(),
             test_known_tools(),
         );
-        let _initial_events = ctx.generate_initial_events();
+        let mut all = ctx.generate_initial_events();
+        all.extend(ctx.process_assistant_response("<thinking>\nabc</thinking>"));
+        all.extend(ctx.generate_final_events());
 
-        let mut all_events = Vec::new();
-        all_events.extend(ctx.process_assistant_response("<thinking>\nabc</thinking>"));
-        all_events.extend(ctx.generate_final_events());
-
-        let message_delta = all_events
+        let delta = all
             .iter()
             .find(|e| e.event == "message_delta")
             .expect("should have message_delta event");
-
-        assert_eq!(
-            message_delta.data["delta"]["stop_reason"], "max_tokens",
-            "stop_reason should be max_tokens when only thinking is produced"
-        );
-
-        // 应补发一套完整的 text 事件（content_block_start + delta 空格 + content_block_stop）
+        assert_eq!(delta.data["delta"]["stop_reason"], "end_turn");
         assert!(
-            all_events.iter().any(|e| {
+            !all.iter().any(|e| {
                 e.event == "content_block_start" && e.data["content_block"]["type"] == "text"
             }),
-            "should emit text content_block_start"
+            "thinking-only turn must not get a padding text block"
         );
-        assert!(
-            all_events.iter().any(|e| {
-                e.event == "content_block_delta"
-                    && e.data["delta"]["type"] == "text_delta"
-                    && e.data["delta"]["text"] == " "
-            }),
-            "should emit text_delta with a single space"
+        assert_eq!(collect_thinking_content(&all).trim(), "abc");
+    }
+
+    #[test]
+    fn native_stop_reason_max_tokens_is_honored_for_thinking_only() {
+        let mut ctx = StreamContext::new_with_thinking(
+            "test-model",
+            1,
+            true,
+            HashMap::new(),
+            test_known_tools(),
         );
-        // text block 应被 generate_final_events 自动关闭
-        let text_block_index = all_events
-            .iter()
-            .find_map(|e| {
-                if e.event == "content_block_start" && e.data["content_block"]["type"] == "text" {
-                    e.data["index"].as_i64()
-                } else {
-                    None
-                }
-            })
-            .expect("text block should exist");
-        assert!(
-            all_events.iter().any(|e| {
-                e.event == "content_block_stop"
-                    && e.data["index"].as_i64() == Some(text_block_index)
-            }),
-            "text block should be stopped"
+        let mut all = ctx.generate_initial_events();
+        all.extend(ctx.process_assistant_response("<thinking>\nabc</thinking>"));
+        let metadata = crate::kiro::model::events::MetadataEvent {
+            stop_reason: Some("MAX_TOKENS".to_string()),
+            ..Default::default()
+        };
+        all.extend(ctx.process_kiro_event(&Event::Metadata(metadata)));
+        all.extend(ctx.generate_final_events());
+        let delta = all.iter().find(|e| e.event == "message_delta").unwrap();
+        assert_eq!(delta.data["delta"]["stop_reason"], "max_tokens");
+    }
+
+    #[test]
+    fn native_stop_sequence_is_mapped() {
+        let mut ctx = StreamContext::new_with_thinking(
+            "test-model",
+            1,
+            false,
+            HashMap::new(),
+            test_known_tools(),
         );
+        let mut all = ctx.generate_initial_events();
+        all.extend(ctx.process_assistant_response("hello"));
+        let metadata = crate::kiro::model::events::MetadataEvent {
+            stop_reason: Some("STOP_SEQUENCE".to_string()),
+            ..Default::default()
+        };
+        all.extend(ctx.process_kiro_event(&Event::Metadata(metadata)));
+        all.extend(ctx.generate_final_events());
+        let delta = all.iter().find(|e| e.event == "message_delta").unwrap();
+        assert_eq!(delta.data["delta"]["stop_reason"], "stop_sequence");
     }
 
     #[test]

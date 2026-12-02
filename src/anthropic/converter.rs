@@ -752,6 +752,8 @@ pub enum ConversionError {
     EmptyMessages,
     /// Claude Code 工具无法映射到 Kiro 内置工具（如 Read.pages 无对应、内置缺 schema）。
     UnsupportedToolMapping(String),
+    /// 消息序列无法表达为 Kiro 的一问一答历史。
+    InvalidMessageSequence(String),
 }
 
 impl std::fmt::Display for ConversionError {
@@ -761,6 +763,9 @@ impl std::fmt::Display for ConversionError {
             ConversionError::EmptyMessages => write!(f, "消息列表为空"),
             ConversionError::UnsupportedToolMapping(reason) => {
                 write!(f, "工具映射不支持: {}", reason)
+            }
+            ConversionError::InvalidMessageSequence(reason) => {
+                write!(f, "消息序列无效: {}", reason)
             }
         }
     }
@@ -879,6 +884,18 @@ pub fn convert_request_with_mode(
         &req.messages[..=last_user_idx]
     } else {
         &req.messages
+    };
+
+    // 2.6. 末尾连续多条 user（典型：tool_result 之后紧跟一条客户端提醒）合并成一条当前消息。
+    // 不合并时 build_history 会把倒数第二条 user 放进历史，只能补一条假的 assistant 回复；
+    // 模型把它当成自己说过的话，会在工具结果之后学着只回 "OK"。
+    let merged_tail: Vec<super::types::Message>;
+    let messages: &[_] = match merge_trailing_user_messages(messages) {
+        Some(merged) => {
+            merged_tail = merged;
+            &merged_tail
+        }
+        None => messages,
     };
 
     // 3. 生成会话 ID 和代理 ID
@@ -2164,17 +2181,45 @@ fn build_history(
         history.push(Message::Assistant(merged));
     }
 
-    // 处理结尾的孤立 user 消息
+    // 历史末尾不能是没回答的 user（Kiro 历史一问一答，当前消息又是 user）。
+    // 入口已合并末尾连续 user，正常请求走不到这里；走到说明消息序列异常，
+    // 直接报错，不伪造一条 assistant 回复。
     if !user_buffer.is_empty() {
-        let merged_user = merge_user_messages(&user_buffer, model_id, &mut image_dedup, mode)?;
-        history.push(Message::User(merged_user));
-
-        // 自动配对一个 "OK" 的 assistant 响应
-        let auto_assistant = HistoryAssistantMessage::new("OK");
-        history.push(Message::Assistant(auto_assistant));
+        return Err(ConversionError::InvalidMessageSequence(
+            "history ends with a user message that has no assistant reply".to_string(),
+        ));
     }
 
     Ok(history)
+}
+
+/// 把末尾连续的多条 user 消息按原顺序合并成一条；末尾只有一条 user 时返回 None。
+fn merge_trailing_user_messages(
+    messages: &[super::types::Message],
+) -> Option<Vec<super::types::Message>> {
+    let start = messages
+        .iter()
+        .rposition(|m| m.role != "user")
+        .map_or(0, |i| i + 1);
+    if messages.len().saturating_sub(start) < 2 {
+        return None;
+    }
+    let mut blocks = Vec::new();
+    for m in &messages[start..] {
+        match &m.content {
+            serde_json::Value::String(s) => {
+                blocks.push(serde_json::json!({"type": "text", "text": s}))
+            }
+            serde_json::Value::Array(arr) => blocks.extend(arr.iter().cloned()),
+            _ => {}
+        }
+    }
+    let mut out = messages[..start].to_vec();
+    out.push(super::types::Message {
+        role: "user".to_string(),
+        content: serde_json::Value::Array(blocks),
+    });
+    Some(out)
 }
 
 /// 合并多个 user 消息
@@ -5552,5 +5597,62 @@ mod tool_id_and_reference_tests {
         assert!(tool_result.is_error);
         assert_eq!(tool_result.status.as_deref(), Some("error"));
         assert_eq!(tool_result.content[0]["text"], "boom");
+    }
+}
+
+#[cfg(test)]
+mod trailing_user_merge_tests {
+    use super::*;
+
+    #[test]
+    fn trailing_user_messages_merge_without_fake_ok() {
+        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "claude-sonnet-4.5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "run the tool"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_ok1", "name": "run_code", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_ok1", "content": "tool output"}
+                ]},
+                {"role": "user", "content": "REMINDER_70c4 background job finished"}
+            ],
+            "tools": [{"name": "run_code", "description": "Run code",
+                       "input_schema": {"type": "object", "properties": {}}}]
+        }))
+        .unwrap();
+        let result = convert_request(&req).unwrap();
+        let state = &result.conversation_state;
+        assert!(
+            !state.history.iter().any(|m| matches!(m,
+                Message::Assistant(a) if a.assistant_response_message.content == "OK")),
+            "trailing user messages must not produce a fake assistant OK in history"
+        );
+        assert!(matches!(state.history.last(), Some(Message::Assistant(_))));
+        let current = &state.current_message.user_input_message;
+        assert!(current.content.contains("REMINDER_70c4"));
+        assert_eq!(current.user_input_message_context.tool_results.len(), 1);
+    }
+
+    #[test]
+    fn leading_consecutive_users_still_merge_into_current() {
+        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "claude-sonnet-4.5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "first"},
+                {"role": "user", "content": "second"}
+            ]
+        }))
+        .unwrap();
+        let result = convert_request(&req).unwrap();
+        let current = &result.conversation_state.current_message.user_input_message;
+        assert!(current.content.contains("first") && current.content.contains("second"));
+        assert!(
+            !result.conversation_state.history.iter().any(|m| matches!(m,
+                Message::Assistant(a) if a.assistant_response_message.content == "OK"))
+        );
     }
 }
