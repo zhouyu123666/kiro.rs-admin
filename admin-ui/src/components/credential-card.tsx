@@ -496,15 +496,34 @@ export function CredentialCard({
             .join(" · ")}
         </Badge>
       )}
+    </>
+  );
+
+  // 分组 / 来源渠道（备注）徽章 —— 列表行中排在最前，保证单行时优先可见
+  const metaBadges = (
+    <>
       {/* 账号所属分组 */}
       {(credential.groups ?? []).map((g) => (
-        <Badge key={g} variant="outline" title={privacyMode ? "账号分组（隐私模式已打码）" : "账号分组"}>
+        <Badge
+          key={g}
+          variant="outline"
+          className="max-w-[10rem] truncate"
+          title={privacyMode ? "账号分组（隐私模式已打码）" : `账号分组：${g}`}
+        >
           {privacyMode ? maskText(g) : g}
         </Badge>
       ))}
       {/* 账号来源渠道 */}
       {credential.sourceChannel && (
-        <Badge variant="outline" title={privacyMode ? "账号来源渠道（隐私模式已打码）" : "账号来源渠道"}>
+        <Badge
+          variant="outline"
+          className="max-w-[12rem] truncate"
+          title={
+            privacyMode
+              ? "账号来源渠道（隐私模式已打码）"
+              : `账号来源渠道：${credential.sourceChannel}`
+          }
+        >
           来源: {privacyMode ? maskText(credential.sourceChannel) : credential.sourceChannel}
         </Badge>
       )}
@@ -661,7 +680,9 @@ export function CredentialCard({
         <div className="truncate text-sm font-medium leading-5">
           {displayName}
         </div>
+        {/* 单行：分组 / 来源渠道（备注）排最前优先显示，其余徽章溢出时裁掉 */}
         <div className="mt-1 flex min-w-0 items-center gap-1 overflow-hidden [&>*]:shrink-0">
+          {metaBadges}
           {badges}
         </div>
       </div>
@@ -951,6 +972,7 @@ export function CredentialCard({
               </CardTitle>
               <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-1 overflow-hidden">
                 {badges}
+                {metaBadges}
               </div>
             </div>
             <Switch
