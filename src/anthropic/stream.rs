@@ -3068,6 +3068,7 @@ mod tests {
     /// 仍回退到统一系数的估算值，不受 message_start 口径影响。
     #[test]
     fn message_start_uses_by_model_estimate_and_fallback_keeps_uniform_estimate() {
+        // 1554 是任意的「按模型估算」值，只验证 message_start 取它、收尾不取它
         let mut ctx = ctx_with_cache("claude-opus-5-5", 1_000);
         ctx.message_start_input_tokens = 1_554;
         let mut events = ctx.generate_initial_events();

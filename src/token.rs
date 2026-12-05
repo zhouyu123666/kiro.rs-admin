@@ -141,19 +141,24 @@ impl InputTokenEstimate {
 
 /// 输入估算的模型修正系数：上游精确输入值 / cl100k 计数。
 ///
-/// 标定数据是 `test/overhead_check/results.jsonl`（2026-11-25，25 个模型）的
+/// 分组标定数据是 `test/overhead_check/results.jsonl`（2026-11-25，25 个模型）的
 /// k40 / k160 场景：同一句英文 cl100k 计 14 token，上游按模型组计 14 / 16 / 24，
-/// 在 40 ~ 4000 句之间线性。样本只有这一句重复的英文，代码、JSON、中文上的比值
-/// 没有测过。
+/// 在 40 ~ 4000 句之间线性。
+///
+/// 线上 agent 流量的比值低于合成样本，opus-5.5 与 fable-5.2 改用线上中位数
+/// （`traces.db` 2026-12-02 ~ 12-05 的流式成功请求，各 1,189 / 807 条，见
+/// `docs/2026-12-05-input-estimate-error-report.md`）。比值随内容和请求规模变化，
+/// 这两个值在 1 万 token 以下的小请求上会偏高约 10%～20%。
 ///
 /// 未列出的模型沿用统一系数。新增模型先实测，不按同代模型推断。
 fn input_token_factor(model: &str) -> f64 {
     match normalize_model_id(model).as_str() {
         "claude-sonnet-4.5" | "claude-opus-4.5" | "claude-haiku-4.5" | "claude-sonnet-4.6"
         | "claude-opus-4.6" => 1.14,
-        "claude-opus-4.7" | "claude-opus-4.8" | "claude-opus-5" | "claude-opus-5.5"
-        | "claude-sonnet-5" | "claude-sonnet-5.5" | "claude-haiku-5.5" | "claude-fable-5.1"
-        | "claude-fable-5.2" | "auto" => 1.71,
+        "claude-opus-5.5" => 1.55,
+        "claude-fable-5.2" => 1.63,
+        "claude-opus-4.7" | "claude-opus-4.8" | "claude-opus-5" | "claude-sonnet-5"
+        | "claude-sonnet-5.5" | "claude-haiku-5.5" | "claude-fable-5.1" | "auto" => 1.71,
         "gpt-5.6-sol" | "gpt-5.6-luna" | "gpt-5.6-terra" | "grok-4.7" | "kimi-k3" | "glm-5"
         | "deepseek-3.2" | "minimax-m2.5" | "minimax-m2.1" | "qwen3-coder-next" => 1.00,
         _ => CLAUDE_TOKEN_CORRECTION_FACTOR,
@@ -646,16 +651,20 @@ mod tests {
             "claude-opus-4.7",
             "claude-opus-4-8",
             "claude-opus-5",
-            "claude-opus-5-5",
             "claude-sonnet-5",
             "claude-sonnet-5.5",
             "claude-haiku-5-5",
             "claude-fable-5.1",
-            "claude-fable-5-2",
-            "claude-opus-5-5-thinking",
             "auto",
         ] {
             assert_eq!(input_token_factor(model), 1.71, "{model}");
+        }
+        // 按线上中位数标定，各种写法都要落到同一个值
+        for model in ["claude-opus-5.5", "claude-opus-5-5", "claude-opus-5-5-thinking"] {
+            assert_eq!(input_token_factor(model), 1.55, "{model}");
+        }
+        for model in ["claude-fable-5.2", "claude-fable-5-2", "claude-fable-5-2-thinking"] {
+            assert_eq!(input_token_factor(model), 1.63, "{model}");
         }
         for model in ["gpt-5.6-sol", "grok-4.7", "kimi-k3", "glm-5", "deepseek-3.2"] {
             assert_eq!(input_token_factor(model), 1.00, "{model}");
@@ -671,14 +680,14 @@ mod tests {
     }
 
     /// 2026-11-25 真实上游样本（`test/overhead_check/results.jsonl`，输出 1 token）。
-    /// 按模型系数的估算应落在上游精确值的 1.5% 以内；统一系数口径保持原值不变。
+    /// 按合成样本标定系数的模型，估算应落在上游精确值的 1.5% 以内；统一系数口径保持原值不变。
+    /// opus-5.5 / fable-5.2 改用线上标定，不在此列，见下一个测试。
     #[test]
     fn by_model_estimate_tracks_upstream_samples() {
         // (模型, k40 精确值, k160 精确值)
         let samples = [
-            ("claude-opus-5.5", 975, 3_855),
-            ("claude-fable-5.2", 975, 3_855),
             ("claude-opus-4.7", 974, 3_854),
+            ("claude-sonnet-5", 973, 3_853),
             ("claude-haiku-4.5", 654, 2_574),
             ("claude-opus-4.6", 654, 2_574),
             ("gpt-5.6-sol", 574, 2_254),
@@ -696,6 +705,24 @@ mod tests {
                     estimate.by_model
                 );
             }
+        }
+    }
+
+    /// opus-5.5 / fable-5.2 的系数取自线上 agent 流量，在重复英文的合成样本上
+    /// 会低估。锁定这个已知偏差的方向和幅度，防止系数被误改回合成样本的值。
+    #[test]
+    fn online_calibrated_factors_underestimate_synthetic_samples() {
+        for (model, low, high) in [
+            ("claude-opus-5.5", -0.11, -0.08),
+            ("claude-fable-5.2", -0.06, -0.03),
+        ] {
+            let estimate = estimate_input_tokens(model, None, &filler_prompt(160), None);
+            let error = estimate.by_model as f64 / 3_855.0 - 1.0;
+            assert!(
+                (low..=high).contains(&error),
+                "{model}: by_model={} error={error:.4}",
+                estimate.by_model
+            );
         }
     }
 
