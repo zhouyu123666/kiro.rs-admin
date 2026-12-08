@@ -197,11 +197,12 @@ async fn main() {
     tracing::info!("负载均衡模式: {}", config.load_balancing_mode);
     if config.account_throttle_failover {
         tracing::info!(
-            "账号级风控转移: 开启（检测到 suspicious activity 时冷却 {}s 并切换凭据）",
-            config.account_throttle_cooldown_secs
+            "账号级风控转移: 开启（suspicious activity 冷却 {}s，速率类 429 冷却 {}s，并切换凭据）",
+            config.account_throttle_cooldown_secs,
+            config.account_rate_limit_cooldown_secs
         );
     } else {
-        tracing::info!("账号级风控转移: 关闭（suspicious activity 429 按普通瞬态错误退避重试，不冷却/不换号）");
+        tracing::info!("账号级风控转移: 关闭（账号级 429 按普通瞬态错误退避重试，不冷却/不换号）");
     }
     if config.quota_reset_recovery_enabled {
         tracing::info!("月度额度自动恢复: 开启（QuotaExceeded 凭据到达重置时间且余额恢复后自动启用）");

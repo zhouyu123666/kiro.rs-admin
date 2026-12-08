@@ -88,13 +88,13 @@ pub trait KiroEndpoint: Send + Sync {
         default_is_bearer_token_invalid(body)
     }
 
-    /// 判断 429 响应体是否表示"账号级限流"
+    /// 判断 429 响应体是否表示"账号级限流"，并区分风控与速率超限
     ///
     /// 与容量类 429（`INSUFFICIENT_MODEL_CAPACITY` / high traffic）区分：账号级限流只针对
     /// 当前凭据生效，故障转移到其它凭据后可立即恢复；容量类 429 是上游模型容量不足，
-    /// 切换凭据无意义，应原号退避重试。
-    fn is_account_throttled(&self, body: &str) -> bool {
-        default_is_account_throttled(body)
+    /// 切换凭据无意义，应原号退避重试。返回 `None` 表示不是账号级限流。
+    fn account_throttle_kind(&self, body: &str) -> Option<AccountThrottleKind> {
+        classify_account_throttle(body)
     }
 
     /// 判断响应体是否表示"账号被封禁/停用"（403/429 + suspended）
@@ -175,7 +175,7 @@ pub fn default_is_bearer_token_invalid(body: &str) -> bool {
     body.contains("The bearer token included in the request is invalid")
 }
 
-/// 账号级 429 的结构化 reason 取值。
+/// 账号级 429 的结构化 reason 取值，均为速率类限流。
 const ACCOUNT_RATE_LIMIT_REASONS: &[&str] = &[
     "USER_REQUEST_RATE_EXCEEDED",
     "CREDIT_CONSUMPTION_RATE_EXCEEDED",
@@ -189,23 +189,33 @@ fn json_reason(value: &serde_json::Value) -> Option<&str> {
         .or_else(|| value.pointer("/error/reason").and_then(|v| v.as_str()))
 }
 
-/// 默认的账号级 429 限流判断逻辑
+/// 账号级 429 的两种类型，冷却时长相差两个数量级。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountThrottleKind {
+    /// suspicious activity 风控：上游对账号施加较长的临时限制，按 `accountThrottleCooldownSecs` 冷却。
+    RiskControl,
+    /// 请求速率 / credit 消耗速率超限：通常几秒到几分钟内自行恢复，
+    /// 按 `accountRateLimitCooldownSecs` 短冷却。
+    RateLimit,
+}
+
+/// 默认的账号级 429 分类逻辑
 ///
-/// 优先按上游 JSON 的 `reason` 分类（`USER_REQUEST_RATE_EXCEEDED` 等）；
+/// 优先按上游 JSON 的 `reason` 分类（`USER_REQUEST_RATE_EXCEEDED` 等，均为速率类）；
 /// 无 reason 的旧响应再按高特异文案兼容：
-/// - `Due to suspicious activity, we are imposing temporary limits ...`
-/// - `5-minute credit limit exceeded`
-/// - `Too many requests, please wait before trying again.`（整句精确匹配）
+/// - `Due to suspicious activity, we are imposing temporary limits ...` → 风控
+/// - `5-minute credit limit exceeded` → 速率类
+/// - `Too many requests, please wait before trying again.`（整句精确匹配）→ 速率类
 ///
 /// `INSUFFICIENT_MODEL_CAPACITY` 等容量类 429 不会命中。
-pub fn default_is_account_throttled(body: &str) -> bool {
+pub fn classify_account_throttle(body: &str) -> Option<AccountThrottleKind> {
     let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
     if parsed
         .as_ref()
         .and_then(json_reason)
         .is_some_and(|reason| ACCOUNT_RATE_LIMIT_REASONS.contains(&reason))
     {
-        return true;
+        return Some(AccountThrottleKind::RateLimit);
     }
 
     let message = parsed
@@ -216,9 +226,15 @@ pub fn default_is_account_throttled(body: &str) -> bool {
         .trim();
     let lower = message.to_ascii_lowercase();
 
-    (lower.contains("suspicious activity") && lower.contains("temporary limits"))
-        || lower.contains("5-minute credit limit exceeded")
+    if lower.contains("suspicious activity") && lower.contains("temporary limits") {
+        return Some(AccountThrottleKind::RiskControl);
+    }
+    if lower.contains("5-minute credit limit exceeded")
         || lower.trim_end_matches('.') == "too many requests, please wait before trying again"
+    {
+        return Some(AccountThrottleKind::RateLimit);
+    }
+    None
 }
 
 /// 默认的"账号被封禁/停用"判断逻辑
@@ -376,44 +392,67 @@ mod tests {
     }
 
     #[test]
-    fn test_default_is_account_throttled() {
+    fn suspicious_activity_is_risk_control() {
         let body = r#"{"message":"Due to suspicious activity, we are imposing temporary limits on how frequently your account (d-9067c98495.84f894a8) can send a request to Kiro while we investigate.","reason":null}"#;
-        assert!(default_is_account_throttled(body));
-        // 普通 429 不应被识别为账号风控
-        assert!(!default_is_account_throttled(
-            "{\"message\":\"Too many requests\"}"
-        ));
+        assert_eq!(
+            classify_account_throttle(body),
+            Some(AccountThrottleKind::RiskControl)
+        );
+        // 普通 429 不应被识别为账号级限流
+        assert_eq!(
+            classify_account_throttle("{\"message\":\"Too many requests\"}"),
+            None
+        );
         // 仅有一半关键词时也不命中
-        assert!(!default_is_account_throttled(
-            "suspicious activity detected"
-        ));
+        assert_eq!(classify_account_throttle("suspicious activity detected"), None);
     }
 
     #[test]
-    fn account_throttle_recognizes_reason_and_known_messages() {
+    fn rate_reasons_and_known_messages_are_rate_limit() {
+        let rate_limit = Some(AccountThrottleKind::RateLimit);
         for reason in ACCOUNT_RATE_LIMIT_REASONS {
             let body = format!(r#"{{"message":"slow down","reason":"{reason}"}}"#);
-            assert!(default_is_account_throttled(&body), "{reason}");
+            assert_eq!(classify_account_throttle(&body), rate_limit, "{reason}");
         }
-        assert!(default_is_account_throttled(
-            r#"{"message":"5-minute credit limit exceeded for this account"}"#
-        ));
-        assert!(default_is_account_throttled(
-            r#"{"message":"Too many requests, please wait before trying again."}"#
-        ));
-        assert!(default_is_account_throttled(
-            "Too many requests, please wait before trying again"
-        ));
+        // 线上实际响应体：速率超限不得按 suspicious activity 风控长冷却
+        assert_eq!(
+            classify_account_throttle(
+                r#"{"message":"Too many requests, please wait before trying again.","reason":"USER_REQUEST_RATE_EXCEEDED"}"#
+            ),
+            rate_limit
+        );
+        assert_eq!(
+            classify_account_throttle(
+                r#"{"message":"5-minute credit limit exceeded for this account"}"#
+            ),
+            rate_limit
+        );
+        assert_eq!(
+            classify_account_throttle(
+                r#"{"message":"Too many requests, please wait before trying again."}"#
+            ),
+            rate_limit
+        );
+        assert_eq!(
+            classify_account_throttle("Too many requests, please wait before trying again"),
+            rate_limit
+        );
     }
 
     #[test]
     fn capacity_429_is_not_account_throttle() {
-        assert!(!default_is_account_throttled(
-            r#"{"message":"I am experiencing high traffic, please try again shortly.","reason":"INSUFFICIENT_MODEL_CAPACITY"}"#
-        ));
-        assert!(!default_is_account_throttled(
-            r#"{"message":"Too many requests, please wait before trying again. Capacity is limited."}"#
-        ));
+        assert_eq!(
+            classify_account_throttle(
+                r#"{"message":"I am experiencing high traffic, please try again shortly.","reason":"INSUFFICIENT_MODEL_CAPACITY"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            classify_account_throttle(
+                r#"{"message":"Too many requests, please wait before trying again. Capacity is limited."}"#
+            ),
+            None
+        );
     }
 
     #[test]

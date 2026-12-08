@@ -620,8 +620,10 @@ pub struct SetProxyBalancingModeRequest {
 pub struct AccountThrottleConfigResponse {
     /// 是否启用账号级 429 故障转移
     pub failover: bool,
-    /// 冷却时长（秒）
+    /// 风控（suspicious activity）冷却时长（秒）
     pub cooldown_secs: u64,
+    /// 速率类 429（`USER_REQUEST_RATE_EXCEEDED` 等）冷却时长（秒）
+    pub rate_limit_cooldown_secs: u64,
     /// 命中窗口内累计多少次账号级 429 才冷却并切换
     pub min_hits: u32,
     /// 未达阈值时原号重试前的退避毫秒数
@@ -637,9 +639,12 @@ pub struct SetAccountThrottleConfigRequest {
     /// 是否启用故障转移；缺省表示不修改
     #[serde(default)]
     pub failover: Option<bool>,
-    /// 冷却时长（秒）；缺省表示不修改，1..=86400
+    /// 风控冷却时长（秒）；缺省表示不修改，1..=86400
     #[serde(default)]
     pub cooldown_secs: Option<u64>,
+    /// 速率类 429 冷却时长（秒）；缺省表示不修改，1..=3600
+    #[serde(default)]
+    pub rate_limit_cooldown_secs: Option<u64>,
     /// 命中阈值；缺省表示不修改，1..=100
     #[serde(default)]
     pub min_hits: Option<u32>,

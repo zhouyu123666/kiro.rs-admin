@@ -475,7 +475,7 @@ export function CredentialCard({
         <Badge
           variant="outline"
           className="border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300"
-          title="普通 429 策略冷却中，到期或手动解除后恢复调度"
+          title="429 短冷却中（账号级速率限流或普通 429 策略），到期或手动解除后恢复调度"
         >
           <Clock className="mr-1 h-3 w-3" />
           429 冷却 {formatThrottleCountdown(Math.ceil(rateLimitRemainingMs / 1000))}

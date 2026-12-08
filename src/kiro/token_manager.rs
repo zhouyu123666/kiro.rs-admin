@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration as StdDuration, Instant};
 
 use crate::http_client::{ProxyConfig, build_client};
+use crate::kiro::endpoint::AccountThrottleKind;
 use crate::kiro::error::UpstreamRateLimitError;
 use crate::kiro::kiro_version::USAGE_API_KIRO_VERSION;
 use crate::kiro::machine_id;
@@ -926,8 +927,8 @@ struct CredentialEntry {
     /// `Some(t)` 且 `t > now()` 时视为不可用；`t <= now()` 时自动恢复。
     /// 不持久化，进程重启后清空。
     throttled_until: Option<Instant>,
-    /// 普通 429 策略冷却到期时间。
-    /// 仅在非默认普通 429 策略启用跨请求冷却时设置，不表示账号级风控或永久失败。
+    /// 短期 429 冷却到期时间：账号级速率类 429，或非默认普通 429 策略的跨请求冷却。
+    /// 不表示账号级风控或永久失败。
     rate_limited_until: Option<Instant>,
     /// 运行中（in-flight）请求计数。least_conn 负载均衡用。
     /// 凭据交给调用方时 +1，请求结束时 -1（由 InFlightGuard 负责）。
@@ -1121,6 +1122,7 @@ pub struct ManagerSnapshot {
 pub struct AccountThrottleUpdate {
     pub failover: Option<bool>,
     pub cooldown_secs: Option<u64>,
+    pub rate_limit_cooldown_secs: Option<u64>,
     pub min_hits: Option<u32>,
     pub retry_delay_ms: Option<u64>,
     pub hit_window_secs: Option<u64>,
@@ -1130,6 +1132,7 @@ pub struct AccountThrottleUpdate {
 struct AccountThrottleSettings {
     failover: bool,
     cooldown_secs: u64,
+    rate_limit_cooldown_secs: u64,
     min_hits: u32,
     retry_delay_ms: u64,
     hit_window_secs: u64,
@@ -1175,6 +1178,8 @@ pub struct MultiTokenManager {
     account_throttle_failover: AtomicBool,
     /// 账号级风控冷却时长（秒，运行时可修改）
     account_throttle_cooldown_secs: AtomicU64,
+    /// 账号级速率类 429 冷却时长（秒，运行时可修改）
+    account_rate_limit_cooldown_secs: AtomicU64,
     /// 账号级 429 冷却前需要的命中次数（运行时可修改）
     account_throttle_min_hits: AtomicU32,
     /// 账号级 429 未达阈值时原号重试前的退避毫秒数（运行时可修改）
@@ -1599,6 +1604,7 @@ impl MultiTokenManager {
         let proxy_balancing_mode = config.proxy_balancing_mode.clone();
         let throttle_failover = config.account_throttle_failover;
         let throttle_cooldown_secs = config.account_throttle_cooldown_secs;
+        let rate_limit_cooldown_secs = config.account_rate_limit_cooldown_secs;
         let throttle_min_hits = config.account_throttle_min_hits;
         let throttle_retry_delay_ms = config.account_throttle_retry_delay_ms;
         let throttle_hit_window_secs = config.account_throttle_hit_window_secs;
@@ -1639,6 +1645,7 @@ impl MultiTokenManager {
             proxy_balancing_mode: Mutex::new(proxy_balancing_mode),
             account_throttle_failover: AtomicBool::new(throttle_failover),
             account_throttle_cooldown_secs: AtomicU64::new(throttle_cooldown_secs),
+            account_rate_limit_cooldown_secs: AtomicU64::new(rate_limit_cooldown_secs),
             account_throttle_min_hits: AtomicU32::new(throttle_min_hits),
             account_throttle_retry_delay_ms: AtomicU64::new(throttle_retry_delay_ms),
             account_throttle_hit_window_secs: AtomicU64::new(throttle_hit_window_secs),
@@ -1758,6 +1765,7 @@ impl MultiTokenManager {
             .filter(|e| {
                 !e.disabled
                     && !e.throttled_until.map(|t| t > now).unwrap_or(false)
+                    && !e.rate_limited_until.map(|t| t > now).unwrap_or(false)
                     && group_matches(&e.credentials.groups, group)
             })
             .count()
@@ -3615,15 +3623,17 @@ impl MultiTokenManager {
         true
     }
 
-    /// 标记凭据进入临时冷却期（账号级 429 风控触发）
+    /// 标记凭据进入临时冷却期（账号级 429 触发）
     ///
-    /// 与 `report_failure` 不同：不计入永久禁用，到期自动恢复，可用于"`suspicious activity` 429"
-    /// 这种短期账号级风控——当前凭据先冷却 N 分钟，故障转移到其它凭据。
+    /// 与 `report_failure` 不同：不计入永久禁用，到期自动恢复，当前凭据先冷却、
+    /// 故障转移到其它凭据。风控（suspicious activity）记入 `throttled_until`；
+    /// 速率类限流记入 `rate_limited_until`，两者在面板上分开显示。
     ///
     /// 标记凭据冷却，并在同一锁临界区内返回当前请求范围的剩余凭据数。
     pub fn report_account_throttled_for_request(
         &self,
         id: u64,
+        kind: AccountThrottleKind,
         cooldown: StdDuration,
         model: Option<&str>,
         group: Option<&str>,
@@ -3633,18 +3643,29 @@ impl MultiTokenManager {
             let mut entries = self.entries.lock();
             if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
                 let until = now + cooldown;
+                let slot = match kind {
+                    AccountThrottleKind::RiskControl => &mut entry.throttled_until,
+                    AccountThrottleKind::RateLimit => &mut entry.rate_limited_until,
+                };
                 // 取较晚的到期时间（多次触发时延长冷却）
-                entry.throttled_until = Some(match entry.throttled_until {
+                *slot = Some(match *slot {
                     Some(prev) if prev > until => prev,
                     _ => until,
                 });
-                // 计入累计失败（账号风控不动连续 failure_count，避免冷却结束后误禁用）
+                // 计入累计失败（账号级 429 不动连续 failure_count，避免冷却结束后误禁用）
                 entry.total_failure_count += 1;
-                tracing::warn!(
-                    "凭据 #{} 触发账号级风控，冷却 {} 秒",
-                    id,
-                    cooldown.as_secs()
-                );
+                match kind {
+                    AccountThrottleKind::RiskControl => tracing::warn!(
+                        "凭据 #{} 触发账号级风控，冷却 {} 秒",
+                        id,
+                        cooldown.as_secs()
+                    ),
+                    AccountThrottleKind::RateLimit => tracing::warn!(
+                        "凭据 #{} 触发账号级速率限流，冷却 {} 秒",
+                        id,
+                        cooldown.as_secs()
+                    ),
+                }
             }
 
             let throttled_now = Instant::now();
@@ -5014,6 +5035,20 @@ impl MultiTokenManager {
         self.account_throttle_cooldown_secs.load(Ordering::Relaxed)
     }
 
+    /// 获取账号级速率类 429 冷却时长秒数（Admin API）
+    pub fn get_account_rate_limit_cooldown_secs(&self) -> u64 {
+        self.account_rate_limit_cooldown_secs.load(Ordering::Relaxed)
+    }
+
+    /// 指定类型的账号级 429 应冷却多久。
+    pub fn account_throttle_cooldown(&self, kind: AccountThrottleKind) -> StdDuration {
+        let secs = match kind {
+            AccountThrottleKind::RiskControl => self.get_account_throttle_cooldown_secs(),
+            AccountThrottleKind::RateLimit => self.get_account_rate_limit_cooldown_secs(),
+        };
+        StdDuration::from_secs(secs.max(1))
+    }
+
     /// 账号级 429 冷却前需要的命中次数（Admin API）
     pub fn get_account_throttle_min_hits(&self) -> u32 {
         self.account_throttle_min_hits.load(Ordering::Relaxed)
@@ -5248,6 +5283,11 @@ impl MultiTokenManager {
         {
             anyhow::bail!("冷却时长必须在 1..=86400 秒内: {}", secs);
         }
+        if let Some(secs) = update.rate_limit_cooldown_secs
+            && !(1..=3_600).contains(&secs)
+        {
+            anyhow::bail!("速率类 429 冷却时长必须在 1..=3600 秒内: {}", secs);
+        }
         if let Some(hits) = update.min_hits
             && !(1..=100).contains(&hits)
         {
@@ -5268,6 +5308,9 @@ impl MultiTokenManager {
         let next = AccountThrottleSettings {
             failover: update.failover.unwrap_or(prev.failover),
             cooldown_secs: update.cooldown_secs.unwrap_or(prev.cooldown_secs),
+            rate_limit_cooldown_secs: update
+                .rate_limit_cooldown_secs
+                .unwrap_or(prev.rate_limit_cooldown_secs),
             min_hits: update.min_hits.unwrap_or(prev.min_hits),
             retry_delay_ms: update.retry_delay_ms.unwrap_or(prev.retry_delay_ms),
             hit_window_secs: update.hit_window_secs.unwrap_or(prev.hit_window_secs),
@@ -5283,9 +5326,10 @@ impl MultiTokenManager {
         }
 
         tracing::info!(
-            "账号级风控配置已更新: failover={}, cooldown_secs={}, min_hits={}, retry_delay_ms={}, hit_window_secs={}",
+            "账号级风控配置已更新: failover={}, cooldown_secs={}, rate_limit_cooldown_secs={}, min_hits={}, retry_delay_ms={}, hit_window_secs={}",
             next.failover,
             next.cooldown_secs,
+            next.rate_limit_cooldown_secs,
             next.min_hits,
             next.retry_delay_ms,
             next.hit_window_secs
@@ -5297,6 +5341,7 @@ impl MultiTokenManager {
         AccountThrottleSettings {
             failover: self.get_account_throttle_failover(),
             cooldown_secs: self.get_account_throttle_cooldown_secs(),
+            rate_limit_cooldown_secs: self.get_account_rate_limit_cooldown_secs(),
             min_hits: self.get_account_throttle_min_hits(),
             retry_delay_ms: self.get_account_throttle_retry_delay_ms(),
             hit_window_secs: self.get_account_throttle_hit_window_secs(),
@@ -5308,6 +5353,8 @@ impl MultiTokenManager {
             .store(settings.failover, Ordering::Relaxed);
         self.account_throttle_cooldown_secs
             .store(settings.cooldown_secs, Ordering::Relaxed);
+        self.account_rate_limit_cooldown_secs
+            .store(settings.rate_limit_cooldown_secs, Ordering::Relaxed);
         self.account_throttle_min_hits
             .store(settings.min_hits, Ordering::Relaxed);
         self.account_throttle_retry_delay_ms
@@ -5331,6 +5378,7 @@ impl MultiTokenManager {
             .with_context(|| format!("重新加载配置失败: {}", config_path.display()))?;
         config.account_throttle_failover = settings.failover;
         config.account_throttle_cooldown_secs = settings.cooldown_secs;
+        config.account_rate_limit_cooldown_secs = settings.rate_limit_cooldown_secs;
         config.account_throttle_min_hits = settings.min_hits;
         config.account_throttle_retry_delay_ms = settings.retry_delay_ms;
         config.account_throttle_hit_window_secs = settings.hit_window_secs;
@@ -7390,6 +7438,7 @@ mod tests {
         assert_eq!(
             manager.report_account_throttled_for_request(
                 1,
+                AccountThrottleKind::RiskControl,
                 StdDuration::from_secs(60),
                 None,
                 Some("g1"),

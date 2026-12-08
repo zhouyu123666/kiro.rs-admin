@@ -311,7 +311,8 @@ Admin API 鉴权同样支持：
 | `loadBalancingMode`               |    `priority` | `priority`、`balanced` 或 `least_conn`                                                     |
 | `proxyBalancingMode`              |      `sticky` | 多代理候选选择策略：`sticky`、`round_robin` 或 `least_load`                                |
 | `accountThrottleFailover`         |        `true` | 账号级 429（`USER_REQUEST_RATE_EXCEEDED` 等 reason 或 suspicious activity 等文案）时是否冷却并切换凭据 |
-| `accountThrottleCooldownSecs`     |        `1800` | 账号级风控冷却秒数                                                                         |
+| `accountThrottleCooldownSecs`     |        `1800` | 账号级风控（suspicious activity）冷却秒数                                                  |
+| `accountRateLimitCooldownSecs`    |          `30` | 账号级速率类 429（`USER_REQUEST_RATE_EXCEEDED` 等）冷却秒数，面板显示为「429 冷却」 |
 | `accountThrottleMinHits`          |           `1` | 命中窗口内累计多少次账号级 429 才冷却并切换；未达阈值时原号退避重试 |
 | `accountThrottleRetryDelayMs`     |         `800` | 未达阈值时原号重试前的退避毫秒数 |
 | `accountThrottleHitWindowSecs`    |          `60` | 账号级 429 命中计数窗口秒数 |

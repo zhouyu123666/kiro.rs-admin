@@ -975,7 +975,7 @@ impl KiroProvider {
             // 账号级限流：达到命中阈值后冷却当前凭据并切换
             if status.as_u16() == 429
                 && self.token_manager.get_account_throttle_failover()
-                && endpoint.is_account_throttled(&body)
+                && let Some(kind) = endpoint.account_throttle_kind(&body)
             {
                 let (hits, should_cool) = self.token_manager.record_account_throttle_hit(ctx.id);
                 if !should_cool {
@@ -997,16 +997,19 @@ impl KiroProvider {
                     }
                     continue;
                 }
-                let cooldown_secs = self.token_manager.get_account_throttle_cooldown_secs().max(1);
+                let cooldown = self.token_manager.account_throttle_cooldown(kind);
+                let cooldown_secs = cooldown.as_secs();
                 tracing::warn!(
-                    "MCP 请求失败（账号级限流，凭据 #{} 冷却 {}s 并切换）: {}",
+                    "MCP 请求失败（账号级 429 {:?}，凭据 #{} 冷却 {}s 并切换）: {}",
+                    kind,
                     ctx.id,
                     cooldown_secs,
                     body
                 );
                 let remaining = self.token_manager.report_account_throttled_for_request(
                     ctx.id,
-                    Duration::from_secs(cooldown_secs),
+                    kind,
+                    cooldown,
                     None,
                     group,
                 );
@@ -1582,9 +1585,15 @@ impl KiroProvider {
             //   普通瞬态走退避重试；下一轮迭代再以主端点起手，形成桶间来回。
             // 429 分类：账号级限流（换号）/ 容量类（原号重试）/ 其它普通 429（按 retryMode）。
             let is_429 = status.as_u16() == 429;
-            let account_rate_limited = is_429 && endpoint.is_account_throttled(&body);
+            let throttle_kind = if is_429 {
+                endpoint.account_throttle_kind(&body)
+            } else {
+                None
+            };
+            let account_rate_limited = throttle_kind.is_some();
+            // 仅在账号风控转移开启时为 Some；下方冷却分支按类型取冷却时长。
             let account_throttled =
-                account_rate_limited && self.token_manager.get_account_throttle_failover();
+                throttle_kind.filter(|_| self.token_manager.get_account_throttle_failover());
             let capacity_limited =
                 is_429 && !account_rate_limited && is_model_capacity_limited(&body);
 
@@ -1594,7 +1603,7 @@ impl KiroProvider {
                 // 分支因此不再重复发射本跳，仅保留控制流。
                 Self::emit_attempt(
                     sink, attempt, ctx.id, endpoint_name, Some(status.as_u16()),
-                    if account_throttled {
+                    if account_throttled.is_some() {
                         outcome::ACCOUNT_THROTTLED
                     } else {
                         outcome::TRANSIENT
@@ -1691,7 +1700,7 @@ impl KiroProvider {
                     return Err(error.into());
                 }
                 // 非账号级 429 的网关内重试已关闭：直接交给客户端退避。
-                if is_429 && !account_throttled && !self.token_manager.model_api_429_retry_enabled() {
+                if is_429 && account_throttled.is_none() && !self.token_manager.model_api_429_retry_enabled() {
                     tracing::warn!(
                         "API 请求失败（普通 429 自动重试已关闭，直接返回客户端）: {}",
                         body
@@ -1702,7 +1711,7 @@ impl KiroProvider {
                 }
                 // 落回主端点 429 分类处理。
                 if status.as_u16() == 429
-                    && !account_throttled
+                    && account_throttled.is_none()
                     && rate_limit_error
                         .as_ref()
                         .is_some_and(|error| !error.should_retry_locally())
@@ -1712,7 +1721,7 @@ impl KiroProvider {
                 let switch_on_ordinary_429 =
                     retry_mode == RetryMode::Failover || retry_policy.credential_switch_on_429;
                 // 容量类 429 换号无意义，跳过切号，落入下方原号退避重试。
-                if is_429 && !account_throttled && !capacity_limited && switch_on_ordinary_429 {
+                if is_429 && account_throttled.is_none() && !capacity_limited && switch_on_ordinary_429 {
                     request_throttled_ids.insert(ctx.id);
                     if self.token_manager.has_available_excluding(
                         model.as_deref(),
@@ -1756,7 +1765,7 @@ impl KiroProvider {
             }
 
             // 账号级限流：仅当前凭据被针对，故障转移到其它凭据可立即恢复（受配置开关控制）。
-            if account_throttled {
+            if let Some(kind) = account_throttled {
                 // 命中次数未达 accountThrottleMinHits：原号退避后重试，不冷却。
                 let (hits, should_cool) = self.token_manager.record_account_throttle_hit(ctx.id);
                 if !should_cool {
@@ -1782,13 +1791,13 @@ impl KiroProvider {
                     continue;
                 }
 
-                let cooldown_secs = self
-                    .token_manager
-                    .get_account_throttle_cooldown_secs()
-                    .max(1);
-                let cooldown = std::time::Duration::from_secs(cooldown_secs);
+                // 风控按 accountThrottleCooldownSecs 长冷却；速率类限流通常几秒内恢复，
+                // 按 accountRateLimitCooldownSecs 短冷却，避免一次上游抖动冷却掉整个号池。
+                let cooldown = self.token_manager.account_throttle_cooldown(kind);
+                let cooldown_secs = cooldown.as_secs();
                 tracing::warn!(
-                    "API 请求失败（账号级风控，凭据 #{} 冷却 {}s 并切换，尝试 {}/{}）: {}",
+                    "API 请求失败（账号级 429 {:?}，凭据 #{} 冷却 {}s 并切换，尝试 {}/{}）: {}",
+                    kind,
                     ctx.id,
                     cooldown_secs,
                     attempt + 1,
@@ -1800,12 +1809,13 @@ impl KiroProvider {
                     .token_manager
                     .report_account_throttled_for_request(
                         ctx.id,
+                        kind,
                         cooldown,
                         model.as_deref(),
                         group,
                     );
                 // 本跳 trace 已在上方降级链入口发射，此处只处理冷却与错误传播。
-                // 账号级风控通常不返回 Retry-After；此时使用本地实际冷却时间，
+                // 账号级 429 通常不返回 Retry-After；此时使用本地实际冷却时间，
                 // 让下游网关在同一时段内也停止调度该虚拟账号。
                 let (rate_limit_error, must_wait_for_upstream) =
                     account_rate_limit_with_fallback(rate_limit_error, cooldown_secs);
@@ -1825,7 +1835,7 @@ impl KiroProvider {
 
             // 账号级限流，但账号风控转移**已关闭**：打日志说明，让开关效果可见。
             // 不冷却，按普通 429 策略处理。
-            if account_rate_limited && !account_throttled {
+            if account_rate_limited && account_throttled.is_none() {
                 tracing::warn!(
                     "检测到账号级限流（凭据 #{}），但账号风控转移已关闭 \
                      (account_throttle_failover=false)，按普通 429 策略处理（不冷却）",
@@ -2738,6 +2748,7 @@ mod rate_limit_classification_tests {
     }
 
     const ACCOUNT_429: &str = r#"{"message":"slow down","reason":"USER_REQUEST_RATE_EXCEEDED"}"#;
+    const SUSPICIOUS_429: &str = r#"{"message":"Due to suspicious activity, we are imposing temporary limits on how frequently your account can send a request to Kiro while we investigate.","reason":null}"#;
     const CAPACITY_429: &str =
         r#"{"message":"I am experiencing high traffic","reason":"INSUFFICIENT_MODEL_CAPACITY"}"#;
     const SUSPENDED_403: &str = r#"{"message":"Your User ID is temporarily suspended.","reason":"TEMPORARILY_SUSPENDED"}"#;
@@ -2801,6 +2812,75 @@ mod rate_limit_classification_tests {
         let result = provider.call_api("{}", None, None).await.unwrap();
         assert_eq!(result.credential_id, 2);
         assert_eq!(*seen.lock(), vec![1, 2]);
+    }
+
+    /// 回归：速率类账号 429 只做短冷却（rate_limited），不得按 suspicious activity 风控长冷却。
+    #[tokio::test]
+    async fn rate_limit_429_gets_short_cooldown_not_risk_control_cooldown() {
+        let (addr, _seen) = serve(Arc::new(|cred, _| {
+            if cred == 1 { (429, ACCOUNT_429.into()) } else { (200, "ok".into()) }
+        }))
+        .await;
+        let provider = provider(
+            addr,
+            priority_config(serde_json::json!({
+                "accountThrottleCooldownSecs": 1800,
+                "accountRateLimitCooldownSecs": 20
+            })),
+            &[1, 2],
+        );
+
+        assert_eq!(provider.call_api("{}", None, None).await.unwrap().credential_id, 2);
+        let snapshot = provider.token_manager.snapshot();
+        let first = snapshot.entries.iter().find(|e| e.id == 1).unwrap();
+        assert_eq!(first.throttled_remaining_secs, None, "速率类 429 不应进入风控冷却");
+        let remaining_ms = first.rate_limited_remaining_ms.expect("应进入 429 短冷却");
+        assert!(remaining_ms <= 20_000, "冷却时长应取 accountRateLimitCooldownSecs: {remaining_ms}");
+    }
+
+    /// 号池内所有账号同时被速率限流时，返回带短 Retry-After 的 429，而不是把号池冷却 30 分钟。
+    #[tokio::test]
+    async fn rate_limit_429_on_every_credential_returns_short_retry_after() {
+        let (addr, seen) = serve(Arc::new(|_, _| (429, ACCOUNT_429.into()))).await;
+        let provider = provider(
+            addr,
+            priority_config(serde_json::json!({"accountRateLimitCooldownSecs": 20})),
+            &[1, 2],
+        );
+
+        let error = provider.call_api("{}", None, None).await.err().unwrap();
+        let rate_limit = error
+            .downcast_ref::<UpstreamRateLimitError>()
+            .expect("应返回类型化 429");
+        assert_eq!(rate_limit.retry_after(), Some("20"));
+        assert_eq!(*seen.lock(), vec![1, 2]);
+        for entry in provider.token_manager.snapshot().entries {
+            assert_eq!(entry.throttled_remaining_secs, None, "凭据 #{}", entry.id);
+            assert!(entry.rate_limited_remaining_ms.is_some(), "凭据 #{}", entry.id);
+        }
+    }
+
+    #[tokio::test]
+    async fn suspicious_activity_429_keeps_risk_control_cooldown() {
+        let (addr, _seen) = serve(Arc::new(|cred, _| {
+            if cred == 1 { (429, SUSPICIOUS_429.into()) } else { (200, "ok".into()) }
+        }))
+        .await;
+        let provider = provider(
+            addr,
+            priority_config(serde_json::json!({
+                "accountThrottleCooldownSecs": 1800,
+                "accountRateLimitCooldownSecs": 20
+            })),
+            &[1, 2],
+        );
+
+        assert_eq!(provider.call_api("{}", None, None).await.unwrap().credential_id, 2);
+        let snapshot = provider.token_manager.snapshot();
+        let first = snapshot.entries.iter().find(|e| e.id == 1).unwrap();
+        let remaining = first.throttled_remaining_secs.expect("风控应进入长冷却");
+        assert!(remaining > 20, "风控冷却应取 accountThrottleCooldownSecs: {remaining}");
+        assert_eq!(first.rate_limited_remaining_ms, None);
     }
 
     #[tokio::test]

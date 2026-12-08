@@ -8,6 +8,7 @@
   "upstreamTotalTimeoutSecs": 0,
   "accountThrottleFailover": true,
   "accountThrottleCooldownSecs": 1800,
+  "accountRateLimitCooldownSecs": 30,
   "accountThrottleMinHits": 1,
   "accountThrottleRetryDelayMs": 800,
   "accountThrottleHitWindowSecs": 60,

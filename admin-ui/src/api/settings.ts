@@ -54,6 +54,7 @@ export interface SessionAffinityConfig {
 export interface AccountThrottleFullConfig {
   failover: boolean
   cooldownSecs: number
+  rateLimitCooldownSecs: number
   minHits: number
   retryDelayMs: number
   hitWindowSecs: number

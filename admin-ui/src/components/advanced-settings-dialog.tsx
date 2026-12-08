@@ -229,6 +229,7 @@ function RetrySection() {
   const [delayMs, setDelayMs] = useState('')
   const [windowSecs, setWindowSecs] = useState('')
   const [cooldown, setCooldown] = useState('')
+  const [rateCooldown, setRateCooldown] = useState('')
 
   useEffect(() => {
     const d = throttle.data
@@ -237,6 +238,7 @@ function RetrySection() {
     setDelayMs(String(d.retryDelayMs))
     setWindowSecs(String(d.hitWindowSecs))
     setCooldown(String(d.cooldownSecs))
+    setRateCooldown(String(d.rateLimitCooldownSecs))
   }, [throttle.data])
 
   return (
@@ -255,7 +257,8 @@ function RetrySection() {
         <NumberField label="账号级 429 冷却前命中次数" value={minHits} onChange={setMinHits} min={1} max={100} suffix="次" />
         <NumberField label="命中计数窗口" value={windowSecs} onChange={setWindowSecs} min={1} max={3600} suffix="秒" />
         <NumberField label="未达阈值时原号重试退避" value={delayMs} onChange={setDelayMs} min={0} max={60000} suffix="毫秒" />
-        <NumberField label="冷却时长" value={cooldown} onChange={setCooldown} min={1} max={86400} suffix="秒" />
+        <NumberField label="风控冷却时长（suspicious activity）" value={cooldown} onChange={setCooldown} min={1} max={86400} suffix="秒" />
+        <NumberField label="速率类 429 冷却时长" value={rateCooldown} onChange={setRateCooldown} min={1} max={3600} suffix="秒" />
       </div>
       <SaveButton
         pending={saveThrottle.isPending}
@@ -264,7 +267,8 @@ function RetrySection() {
           minHits: parseIntField('命中次数', minHits, 1, 100),
           hitWindowSecs: parseIntField('命中计数窗口', windowSecs, 1, 3600),
           retryDelayMs: parseIntField('重试退避', delayMs, 0, 60000),
-          cooldownSecs: parseIntField('冷却时长', cooldown, 1, 86400),
+          cooldownSecs: parseIntField('风控冷却时长', cooldown, 1, 86400),
+          rateLimitCooldownSecs: parseIntField('速率类 429 冷却时长', rateCooldown, 1, 3600),
         }))}
       />
     </Section>

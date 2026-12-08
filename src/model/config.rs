@@ -317,17 +317,25 @@ pub struct Config {
     #[serde(default = "default_proxy_balancing_mode")]
     pub proxy_balancing_mode: String,
 
-    /// 账号级 429 风控触发时是否对当前凭据进入冷却并故障转移（默认 true）。
+    /// 账号级 429 触发时是否对当前凭据进入冷却并故障转移（默认 true）。
     ///
-    /// 关闭后：429 + suspicious activity 仍按普通瞬态错误重试，不切换凭据。
-    /// 开启后：识别到 suspicious activity 字符串时，把当前凭据冷却 `account_throttle_cooldown_secs` 秒，
-    /// 立即切换到下一个可用凭据。
+    /// 关闭后：账号级 429 按普通瞬态错误重试，不冷却、不切换凭据。
+    /// 开启后：suspicious activity 风控冷却 `account_throttle_cooldown_secs` 秒，
+    /// 速率类限流（`USER_REQUEST_RATE_EXCEEDED` 等）冷却 `account_rate_limit_cooldown_secs` 秒，
+    /// 并立即切换到下一个可用凭据。
     #[serde(default = "default_account_throttle_failover")]
     pub account_throttle_failover: bool,
 
-    /// 账号级风控冷却时长（秒，默认 1800 = 30 分钟）。
+    /// 账号级风控（suspicious activity）冷却时长（秒，默认 1800 = 30 分钟）。
     #[serde(default = "default_account_throttle_cooldown_secs")]
     pub account_throttle_cooldown_secs: u64,
+
+    /// 账号级速率类 429（`USER_REQUEST_RATE_EXCEEDED` 等）冷却时长（秒，默认 30）。
+    ///
+    /// 这类限流通常几秒内自行恢复，且常在多个账号上同时出现；沿用风控的长冷却
+    /// 会把整个号池一次性冷却掉。
+    #[serde(default = "default_account_rate_limit_cooldown_secs")]
+    pub account_rate_limit_cooldown_secs: u64,
 
     /// 账号级 429 在命中窗口内累计多少次才冷却并切换凭据（默认 1，即首次命中就切换）。
     ///
@@ -531,6 +539,10 @@ fn default_account_throttle_cooldown_secs() -> u64 {
     30 * 60
 }
 
+fn default_account_rate_limit_cooldown_secs() -> u64 {
+    30
+}
+
 fn default_true() -> bool {
     true
 }
@@ -636,6 +648,7 @@ impl Default for Config {
             proxy_balancing_mode: default_proxy_balancing_mode(),
             account_throttle_failover: default_account_throttle_failover(),
             account_throttle_cooldown_secs: default_account_throttle_cooldown_secs(),
+            account_rate_limit_cooldown_secs: default_account_rate_limit_cooldown_secs(),
             account_throttle_min_hits: default_account_throttle_min_hits(),
             account_throttle_retry_delay_ms: default_account_throttle_retry_delay_ms(),
             account_throttle_hit_window_secs: default_account_throttle_hit_window_secs(),

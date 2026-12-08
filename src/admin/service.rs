@@ -2251,6 +2251,7 @@ impl AdminService {
         AccountThrottleConfigResponse {
             failover: self.token_manager.get_account_throttle_failover(),
             cooldown_secs: self.token_manager.get_account_throttle_cooldown_secs(),
+            rate_limit_cooldown_secs: self.token_manager.get_account_rate_limit_cooldown_secs(),
             min_hits: self.token_manager.get_account_throttle_min_hits(),
             retry_delay_ms: self.token_manager.get_account_throttle_retry_delay_ms(),
             hit_window_secs: self.token_manager.get_account_throttle_hit_window_secs(),
@@ -2265,18 +2266,20 @@ impl AdminService {
         let update = crate::kiro::token_manager::AccountThrottleUpdate {
             failover: req.failover,
             cooldown_secs: req.cooldown_secs,
+            rate_limit_cooldown_secs: req.rate_limit_cooldown_secs,
             min_hits: req.min_hits,
             retry_delay_ms: req.retry_delay_ms,
             hit_window_secs: req.hit_window_secs,
         };
         if update.failover.is_none()
             && update.cooldown_secs.is_none()
+            && update.rate_limit_cooldown_secs.is_none()
             && update.min_hits.is_none()
             && update.retry_delay_ms.is_none()
             && update.hit_window_secs.is_none()
         {
             return Err(AdminServiceError::InvalidCredential(
-                "至少提供 failover、cooldownSecs、minHits、retryDelayMs、hitWindowSecs 中的一个字段"
+                "至少提供 failover、cooldownSecs、rateLimitCooldownSecs、minHits、retryDelayMs、hitWindowSecs 中的一个字段"
                     .to_string(),
             ));
         }

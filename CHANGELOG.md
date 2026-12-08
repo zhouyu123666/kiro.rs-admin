@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### 🔧 修复 — 速率类 429 把整个号池冷却 30 分钟
+
+- 上游 `{"reason":"USER_REQUEST_RATE_EXCEEDED"}`（`Too many requests, please wait before trying again.`）是秒级的请求速率限流，此前与 suspicious activity 风控共用 `accountThrottleCooldownSecs`（默认 1800 秒）。这类限流常在多个账号上同时出现，一个请求会在几秒内依次冷却所有账号，之后的请求全部返回「所有凭据均已禁用」。
+- 账号级 429 拆成两类：suspicious activity 风控仍按 `accountThrottleCooldownSecs` 冷却；速率类（`USER_REQUEST_RATE_EXCEEDED` / `SERVICE_REQUEST_RATE_EXCEEDED` / `CREDIT_CONSUMPTION_RATE_EXCEEDED`、`5-minute credit limit exceeded`、`Too many requests...` 整句）按新增的 `accountRateLimitCooldownSecs`（默认 30 秒，1..=3600）冷却。两类都照旧先走多端点降级链，再换号。
+- 速率类冷却在面板上显示为蓝色「429 冷却」徽章，与橙色的风控「冷却」区分；全部账号都被限流时返回 429，`Retry-After` 为短冷却秒数。
+- Admin API `GET` / `PUT /api/admin/config/account-throttle` 新增 `rateLimitCooldownSecs` 字段；Admin UI：高级设置 →「429 重试」新增「速率类 429 冷却时长」。
+- 重试预算的可用凭据数同时排除 429 短冷却中的凭据，与选号逻辑一致。
+
 ### ✨ 新功能 — 月度额度重置后自动恢复 QuotaExceeded 凭据（默认关闭）
 
 - 参考 ZyphrZero/kiro.rs PR #107。新增 `quotaResetRecoveryEnabled` 配置（默认 `false`，不改变现有行为）；开启后，后台余额刷新任务会复查因额度用尽而禁用的凭据，省去每个计费周期初逐个手动启用。
