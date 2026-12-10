@@ -404,8 +404,8 @@ struct ImageBudget {
 }
 
 /// Counts the total number of images in the payload and their base64 byte size.
-/// Looks only at inline base64 (image source.type == "base64"), skipping url-mode images (which do not
-/// go directly into a Bedrock single message body). This is a lightweight O(N) scan that does not decode base64.
+/// Looks only at inline base64 (image source.type == "base64"). It runs before url-mode images are
+/// downloaded and inlined, so those are not counted. This is a lightweight O(N) scan that does not decode base64.
 fn count_image_budget(payload: &super::types::MessagesRequest) -> ImageBudget {
     let mut count = 0usize;
     let mut total = 0usize;
@@ -440,6 +440,24 @@ fn count_image_budget(payload: &super::types::MessagesRequest) -> ImageBudget {
         total_b64_bytes: total,
         largest_b64_bytes: largest,
     }
+}
+
+/// 把请求里的 URL 图片下载并改写成内联 base64 图片（Kiro 上游只接受图片字节）。
+/// 本轮消息里的图片取不到时返回 400 响应，由调用方直接返回给客户端。
+async fn resolve_image_urls_or_reject(
+    payload: &mut MessagesRequest,
+    hook: &UsageRecordHook,
+) -> Result<(), Response> {
+    let Err(e) = super::image_url::resolve_image_urls(&mut payload.messages).await else {
+        return Ok(());
+    };
+    tracing::warn!("图片 URL 解析失败: {}", e);
+    hook.record(0, 0, 0, 0, 0, 0.0, "error");
+    Err((
+        StatusCode::BAD_REQUEST,
+        Json(ErrorResponse::new("invalid_request_error", e.to_string())),
+    )
+        .into_response())
 }
 
 /// 将 KiroProvider 错误映射为 HTTP 响应
@@ -969,6 +987,9 @@ pub async fn post_messages(
         );
     }
     let hook = UsageRecordHook::from_state(&state, key_ctx.key_id, payload.model.clone());
+    if let Err(resp) = resolve_image_urls_or_reject(&mut payload, &hook).await {
+        return resp;
+    }
     // 检查 KiroProvider 是否可用
     let provider = match &state.kiro_provider {
         Some(p) => p.clone(),
@@ -2193,6 +2214,9 @@ pub async fn post_messages_cc(
         "Received POST /cc/v1/messages request"
     );
     let hook = UsageRecordHook::from_state(&state, key_ctx.key_id, payload.model.clone());
+    if let Err(resp) = resolve_image_urls_or_reject(&mut payload, &hook).await {
+        return resp;
+    }
 
     // 检查 KiroProvider 是否可用
     let provider = match &state.kiro_provider {

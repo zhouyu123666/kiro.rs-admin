@@ -351,12 +351,21 @@ pub struct ContentBlock {
 }
 
 /// 图片数据源
+///
+/// 两种形式：
+/// - `{"type": "base64", "media_type": "image/png", "data": "..."}`
+/// - `{"type": "url", "url": "https://..."}`：handler 在转换请求之前会把它下载并改写成
+///   base64 形式（见 `image_url` 模块），转换器只处理 base64。
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ImageSource {
     #[serde(rename = "type")]
     pub source_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub media_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 // === Count Tokens 端点类型 ===

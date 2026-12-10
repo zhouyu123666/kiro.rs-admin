@@ -698,6 +698,25 @@ Kiro 历史消息只支持单一的 `content` 字符串，因此回放历史 ass
 | `KIRO_RS_IMAGE_JPEG_QUALITY`  |     `85` | JPEG 输出质量                    |
 | `KIRO_RS_IMAGE_CACHE_MAX_BYTES` | `67108864` | 缩放结果跨请求缓存的记账上限（字节，约 64MB），`0` 关闭缓存；进程启动后首次处理图片时读取 |
 
+### 图片 URL
+
+`/v1/messages` 与 `/cc/v1/messages` 的图片块支持 `{"type": "url", "url": "https://..."}`；OpenAI 兼容接口（`/v1/chat/completions` 的 `image_url`、`/v1/responses` 的 `input_image`）里的 http(s) 图片地址走同一套逻辑。Kiro 上游只接受图片字节，服务端会先把图片下载下来转成 base64，再走上面的压缩流程。
+
+- 只允许 `http` / `https`；格式按文件头识别（PNG / JPEG / GIF / WebP），不依赖响应的 `Content-Type`
+- 默认拒绝回环、内网、链路本地等非公网地址（含域名解析结果和重定向的每一跳），下载不走代理
+- 本轮消息里的图片下载失败时返回 400 并说明原因；历史消息里的图片失效时替换成 `[image unavailable: <url>]` 占位文本
+- 下载结果按 URL 在内存中缓存 1 小时（上限约 64MB），多轮对话不会重复下载
+- 单次请求最多下载 20 个不同的 URL
+
+| 变量                              |     默认值 | 说明                                                         |
+| --------------------------------- | ---------: | ------------------------------------------------------------ |
+| `KIRO_RS_IMAGE_URL_FETCH`         |        `1` | `0`、`false`、`no`、`off` 可关闭；关闭后本轮带 URL 图片的请求返回 400 |
+| `KIRO_RS_IMAGE_URL_MAX_BYTES`     | `10485760` | 单张图片大小上限（字节）                                     |
+| `KIRO_RS_IMAGE_URL_TIMEOUT_SECS`  |       `15` | 单张图片下载总超时（秒）                                     |
+| `KIRO_RS_IMAGE_URL_ALLOW_PRIVATE` |        `0` | 设为 `1` 允许访问内网地址；仅在网关与图片源同处可信内网时开启 |
+
+以上变量在进程启动后首次处理 URL 图片时读取。
+
 <a id="usage-cache-logs"></a>
 
 ## 用量、缓存与日志

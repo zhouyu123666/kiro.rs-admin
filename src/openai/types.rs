@@ -846,10 +846,30 @@ fn image_part_to_anthropic(part: &Value) -> Result<Option<Value>, OpenAIConversi
         })));
     }
 
+    // http(s) 地址交给 Anthropic 层：`post_messages` 入口会把 URL 图片下载并改写成 base64
+    // （见 `anthropic::image_url`），下载失败时由那里返回 400。
+    if is_http_url(url) {
+        return Ok(Some(json!({
+            "type": "image",
+            "source": {
+                "type": "url",
+                "url": url
+            }
+        })));
+    }
+
     Ok(Some(json!({
         "type": "text",
         "text": format!("[image_url: {}]", url)
     })))
+}
+
+fn is_http_url(url: &str) -> bool {
+    let has_scheme = |scheme: &str| {
+        url.get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+    };
+    has_scheme("http://") || has_scheme("https://")
 }
 
 fn parse_data_url(url: &str) -> Option<(&str, &str)> {

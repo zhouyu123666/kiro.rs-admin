@@ -1737,6 +1737,65 @@ mod tests {
     }
 
     #[test]
+    fn chat_image_url_becomes_anthropic_url_image() {
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4.5",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/a.png", "detail": "high"}},
+                    {"type": "image_url", "image_url": {"url": "HTTP://example.com/b.jpg"}},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                    {"type": "image_url", "image_url": {"url": "ftp://example.com/c.png"}}
+                ]
+            }]
+        }))
+        .unwrap();
+        let converted = chat_to_anthropic(&req).unwrap();
+        let content = &converted.anthropic.messages[0].content;
+        assert_eq!(
+            content[1],
+            json!({"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}})
+        );
+        assert_eq!(
+            content[2],
+            json!({"type": "image", "source": {"type": "url", "url": "HTTP://example.com/b.jpg"}})
+        );
+        // data URL 仍然直接内联
+        assert_eq!(
+            content[3],
+            json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}})
+        );
+        // 非 http(s) 地址无法下载，保留文本占位
+        assert_eq!(
+            content[4],
+            json!({"type": "text", "text": "[image_url: ftp://example.com/c.png]"})
+        );
+    }
+
+    #[test]
+    fn responses_input_image_becomes_anthropic_url_image() {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4.5",
+            "input": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "describe"},
+                    {"type": "input_image", "image_url": "https://example.com/a.png"}
+                ]
+            }]
+        }))
+        .unwrap();
+        let chat = responses_to_chat_request(&req, Vec::new()).unwrap();
+        let converted = chat_to_anthropic(&chat).unwrap();
+        assert_eq!(
+            converted.anthropic.messages[0].content[1],
+            json!({"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}})
+        );
+    }
+
+    #[test]
     fn gpt_5_6_responses_model_is_not_downgraded() {
         let req: ResponsesRequest = serde_json::from_value(json!({
             "model": "gpt-5.6-sol",

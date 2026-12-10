@@ -1399,6 +1399,11 @@ fn extract_kiro_image(
     dedup: &mut Option<&mut std::collections::HashSet<String>>,
     images: &mut Vec<KiroImage>,
 ) -> Option<String> {
+    if source.source_type == "url" {
+        // handler 入口已经把 URL 图片改写成 base64；走到这里说明调用方跳过了那一步
+        tracing::warn!("图片 URL 未被解析成内联数据，已忽略该图片");
+        return None;
+    }
     let format = get_image_format(&source.media_type)?;
     // History dedup: an already-seen image omits its base64 and returns placeholder text
     // The same SHA256 digest is reused as the cross-request shrink cache key
@@ -4895,6 +4900,29 @@ mod tests {
 
     // base64 of a 1x1 PNG (valid PNG header, so resize just passes it through)
     const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+    #[test]
+    fn test_unresolved_url_image_is_skipped_without_dropping_text() {
+        // handler 会在转换前把 URL 图片改写成 base64；这里验证漏掉那一步时转换器不会出错，
+        // 也不会把同一条消息里的文本一起丢掉。
+        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "claude-sonnet-4.5",
+            "max_tokens": 1024,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}},
+                    {"type": "text", "text": "describe it"}
+                ]
+            }]
+        }))
+        .unwrap();
+
+        let result = convert_request(&req).unwrap();
+        let msg = &result.conversation_state.current_message.user_input_message;
+        assert!(msg.images.is_empty());
+        assert!(msg.content.contains("describe it"));
+    }
 
     #[test]
     fn test_tool_result_image_lifts_to_top_level() {
