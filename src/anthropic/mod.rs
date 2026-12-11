@@ -25,7 +25,7 @@
 pub mod cache_metering;
 pub(crate) mod converter;
 pub(crate) mod handlers;
-mod image_url;
+mod media_url;
 pub(crate) mod middleware;
 mod model_catalog;
 mod router;

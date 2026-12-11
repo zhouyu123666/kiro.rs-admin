@@ -355,7 +355,7 @@ pub struct ContentBlock {
 /// 两种形式：
 /// - `{"type": "base64", "media_type": "image/png", "data": "..."}`
 /// - `{"type": "url", "url": "https://..."}`：handler 在转换请求之前会把它下载并改写成
-///   base64 形式（见 `image_url` 模块），转换器只处理 base64。
+///   base64 形式（见 `media_url` 模块），转换器只处理 base64。
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ImageSource {
     #[serde(rename = "type")]

@@ -1796,6 +1796,91 @@ mod tests {
     }
 
     #[test]
+    fn chat_file_part_becomes_anthropic_document() {
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4.5",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "summarize"},
+                    {"type": "file", "file": {"file_url": "https://example.com/a.pdf", "filename": "a.pdf"}},
+                    {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERi0=", "filename": "b.pdf"}},
+                    {"type": "file", "file": {"file_data": "JVBERi0="}},
+                    {"type": "file", "file": {"file_data": "https://example.com/c.pdf"}},
+                    {"type": "file", "file": {"file_data": "data:text/plain;base64,aGVsbG8="}}
+                ]
+            }]
+        }))
+        .unwrap();
+        let converted = chat_to_anthropic(&req).unwrap();
+        let content = &converted.anthropic.messages[0].content;
+        assert_eq!(
+            content[1],
+            json!({"type": "document", "title": "a.pdf",
+                   "source": {"type": "url", "url": "https://example.com/a.pdf"}})
+        );
+        assert_eq!(
+            content[2],
+            json!({"type": "document", "title": "b.pdf",
+                   "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}})
+        );
+        // 不带 data: 前缀的 base64 按 PDF 处理
+        assert_eq!(
+            content[3],
+            json!({"type": "document",
+                   "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}})
+        );
+        assert_eq!(
+            content[4],
+            json!({"type": "document", "source": {"type": "url", "url": "https://example.com/c.pdf"}})
+        );
+        assert_eq!(
+            content[5],
+            json!({"type": "document",
+                   "source": {"type": "text", "media_type": "text/plain", "data": "hello"}})
+        );
+    }
+
+    #[test]
+    fn chat_file_part_rejects_unreachable_files() {
+        for (file, expected) in [
+            (json!({"file_id": "file-abc123"}), "file_id"),
+            (json!({"file_url": "ftp://example.com/a.pdf"}), "http / https"),
+        ] {
+            let req: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "claude-sonnet-4.5",
+                "messages": [{"role": "user", "content": [{"type": "file", "file": file}]}]
+            }))
+            .unwrap();
+            let Err(e) = chat_to_anthropic(&req) else {
+                panic!("{expected}: 应当返回错误");
+            };
+            assert!(e.to_string().contains(expected), "{e}");
+        }
+    }
+
+    #[test]
+    fn responses_input_file_becomes_anthropic_document() {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4.5",
+            "input": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "summarize"},
+                    {"type": "input_file", "file_url": "https://example.com/a.pdf"}
+                ]
+            }]
+        }))
+        .unwrap();
+        let chat = responses_to_chat_request(&req, Vec::new()).unwrap();
+        let converted = chat_to_anthropic(&chat).unwrap();
+        assert_eq!(
+            converted.anthropic.messages[0].content[1],
+            json!({"type": "document", "source": {"type": "url", "url": "https://example.com/a.pdf"}})
+        );
+    }
+
+    #[test]
     fn gpt_5_6_responses_model_is_not_downgraded() {
         let req: ResponsesRequest = serde_json::from_value(json!({
             "model": "gpt-5.6-sol",

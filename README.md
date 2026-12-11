@@ -715,7 +715,47 @@ Kiro 历史消息只支持单一的 `content` 字符串，因此回放历史 ass
 | `KIRO_RS_IMAGE_URL_TIMEOUT_SECS`  |       `15` | 单张图片下载总超时（秒）                                     |
 | `KIRO_RS_IMAGE_URL_ALLOW_PRIVATE` |        `0` | 设为 `1` 允许访问内网地址；仅在网关与图片源同处可信内网时开启 |
 
-以上变量在进程启动后首次处理 URL 图片时读取。
+以上变量在进程启动后首次处理 URL 图片或文档时读取。
+
+### PDF 文档
+
+`/v1/messages` 与 `/cc/v1/messages` 支持 Anthropic 的文档块：
+
+```json
+{"type": "document", "source": {"type": "url", "url": "https://example.com/report.pdf"}}
+```
+
+`source` 支持三种形式：`url`（http / https 地址的 PDF）、`base64`（`media_type: application/pdf`）、`text`（`media_type: text/plain`）。
+
+Kiro 上游没有文档输入通道，服务端按页处理 PDF 后再发给模型：有文字层的页提取文字，合并成一个文本块（带 `title`、`context` 和来源地址，多页时每页以 `[page N]` 开头）；没有文字层的页（扫描件）渲染成 JPEG 图片（长边 1568px），作为图片块跟在文本块后面，之后走上面的图片压缩流程；有文字层但带图片或图表的页，文字照常提取，另外再附一张整页图片。因此：
+
+- 带图判定是按绘制指令估算的：页内图片合计占页面面积 3% 以上，或矢量路径不少于 30 条且其中至少 5 条宽高都超过 20pt。表格线、单个背景框不算；很小的图标、路径很少的简单示意图可能漏判，这类页只有文字能到达模型
+- 版式：默认只有扫描页和带图表的页附图，普通文字页只有文字，排版（分栏、字号、位置）不保留。设置 `KIRO_RS_DOCUMENT_ALL_PAGE_IMAGES=1` 后，剩余额度按页码顺序分给普通文字页，模型能看到这些页的原貌，代价是请求体和图片 token 明显增加
+- 一个 PDF 最多把 10 页转成图片，扫描页优先，剩余额度按页码顺序给带图表的文字页，超出的页在文本末尾注明；每页图片约 200–400KB（base64），页数多时请求体会明显变大
+- 需要打开密码的 PDF 无法读取，本轮请求返回 400 并说明原因
+- URL 文档沿用图片 URL 的下载规则：公网地址限制、失败处理、1 小时缓存、单次请求 20 个 URL 的上限（图片和文档合计）、`KIRO_RS_IMAGE_URL_FETCH` / `_ALLOW_PRIVATE`；下载超时单独配置
+- `base64` 和 `text` 形式不需要下载，不受 `KIRO_RS_IMAGE_URL_FETCH` 影响
+
+| 变量                                |     默认值 | 说明                                                     |
+| ----------------------------------- | ---------: | -------------------------------------------------------- |
+| `KIRO_RS_DOCUMENT_URL_MAX_BYTES`    | `33554432` | 单个 URL 文档大小上限（字节，约 32MB）                    |
+| `KIRO_RS_DOCUMENT_URL_TIMEOUT_SECS` |       `30` | 单个 URL 文档下载总超时（秒）                             |
+| `KIRO_RS_DOCUMENT_MAX_IMAGE_PAGES`  |       `10` | 一个 PDF 最多转成图片的页数（扫描页与带图表的文字页合计）；`0` 关闭页面转图片 |
+| `KIRO_RS_DOCUMENT_ALL_PAGE_IMAGES` | `0` | 设为 `1` 时普通文字页也附整页图片（保留版式），仍受上面的页数上限约束 |
+
+PDF 解析（文字提取加页面渲染）另有 30 秒的时间预算，用完后不再渲染剩余的页。
+
+OpenAI 兼容接口的文件输入走同一套逻辑：
+
+```json
+{"type": "file", "file": {"file_url": "https://example.com/report.pdf", "filename": "report.pdf"}}
+```
+
+- `/v1/chat/completions` 用 `{"type": "file", "file": {...}}`，`/v1/responses` 用 `{"type": "input_file", ...}`（字段平铺）
+- `file_url`：http / https 地址的 PDF。OpenAI 官方的 Chat Completions 没有这个字段，这里是扩展
+- `file_data`：`data:application/pdf;base64,...`、不带前缀的 base64、`data:text/plain;base64,...`，或 http / https 地址
+- `filename` 作为文档标题
+- 只有 `file_id` 的请求返回 400：文件存放在 OpenAI 侧，网关取不到
 
 <a id="usage-cache-logs"></a>
 

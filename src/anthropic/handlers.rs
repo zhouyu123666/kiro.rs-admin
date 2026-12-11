@@ -442,16 +442,18 @@ fn count_image_budget(payload: &super::types::MessagesRequest) -> ImageBudget {
     }
 }
 
-/// 把请求里的 URL 图片下载并改写成内联 base64 图片（Kiro 上游只接受图片字节）。
-/// 本轮消息里的图片取不到时返回 400 响应，由调用方直接返回给客户端。
-async fn resolve_image_urls_or_reject(
+/// 把请求里的 URL 图片下载并改写成内联 base64 图片（Kiro 上游只接受图片字节），
+/// 把文档块（URL / base64 的 PDF、纯文本）改写成文本块，PDF 里的扫描页改写成图片块
+/// （Kiro 上游没有文档通道）。
+/// 本轮消息里的图片 / 文档取不到时返回 400 响应，由调用方直接返回给客户端。
+async fn resolve_media_sources_or_reject(
     payload: &mut MessagesRequest,
     hook: &UsageRecordHook,
 ) -> Result<(), Response> {
-    let Err(e) = super::image_url::resolve_image_urls(&mut payload.messages).await else {
+    let Err(e) = super::media_url::resolve_media_sources(&mut payload.messages).await else {
         return Ok(());
     };
-    tracing::warn!("图片 URL 解析失败: {}", e);
+    tracing::warn!("图片 / 文档来源解析失败: {}", e);
     hook.record(0, 0, 0, 0, 0, 0.0, "error");
     Err((
         StatusCode::BAD_REQUEST,
@@ -987,7 +989,7 @@ pub async fn post_messages(
         );
     }
     let hook = UsageRecordHook::from_state(&state, key_ctx.key_id, payload.model.clone());
-    if let Err(resp) = resolve_image_urls_or_reject(&mut payload, &hook).await {
+    if let Err(resp) = resolve_media_sources_or_reject(&mut payload, &hook).await {
         return resp;
     }
     // 检查 KiroProvider 是否可用
@@ -2214,7 +2216,7 @@ pub async fn post_messages_cc(
         "Received POST /cc/v1/messages request"
     );
     let hook = UsageRecordHook::from_state(&state, key_ctx.key_id, payload.model.clone());
-    if let Err(resp) = resolve_image_urls_or_reject(&mut payload, &hook).await {
+    if let Err(resp) = resolve_media_sources_or_reject(&mut payload, &hook).await {
         return resp;
     }
 

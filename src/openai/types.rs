@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -407,7 +408,7 @@ fn response_input_item_to_messages(
             }])
         }
         "input_text" | "text" => Ok(text_item_to_user_message(obj)),
-        "input_image" | "image" | "image_url" => Ok(vec![OpenAIMessage {
+        "input_image" | "image" | "image_url" | "input_file" | "file" => Ok(vec![OpenAIMessage {
             role: "user".to_string(),
             content: Some(Value::Array(vec![item.clone()])),
             tool_calls: Vec::new(),
@@ -807,6 +808,11 @@ fn append_content_part_inner(
                 blocks.push(block);
             }
         }
+        "file" | "input_file" => {
+            if let Some(block) = file_part_to_anthropic(part)? {
+                blocks.push(block);
+            }
+        }
         _ => {
             if let Some(text) = obj.get("text").and_then(Value::as_str)
                 && !text.is_empty()
@@ -847,7 +853,7 @@ fn image_part_to_anthropic(part: &Value) -> Result<Option<Value>, OpenAIConversi
     }
 
     // http(s) 地址交给 Anthropic 层：`post_messages` 入口会把 URL 图片下载并改写成 base64
-    // （见 `anthropic::image_url`），下载失败时由那里返回 400。
+    // （见 `anthropic::media_url`），下载失败时由那里返回 400。
     if is_http_url(url) {
         return Ok(Some(json!({
             "type": "image",
@@ -862,6 +868,67 @@ fn image_part_to_anthropic(part: &Value) -> Result<Option<Value>, OpenAIConversi
         "type": "text",
         "text": format!("[image_url: {}]", url)
     })))
+}
+
+/// 文件输入（`/v1/chat/completions` 的 `file`、`/v1/responses` 的 `input_file`）转成
+/// Anthropic 文档块，由 `post_messages` 入口提取文字（见 `anthropic::media_url`）。
+///
+/// 字段既可以嵌在 `file` 对象里（Chat Completions），也可以平铺在 part 上（Responses）：
+/// - `file_url`（或 `url`）：http(s) 地址的 PDF
+/// - `file_data`：`data:application/pdf;base64,...`、不带前缀的 base64，或 http(s) 地址
+/// - `filename`：作为文档标题
+///
+/// 只有 `file_id` 的文件存放在 OpenAI 侧，这里取不到，直接报错。
+fn file_part_to_anthropic(part: &Value) -> Result<Option<Value>, OpenAIConversionError> {
+    let Some(obj) = part.as_object() else {
+        return Ok(None);
+    };
+    let nested = obj.get("file").and_then(Value::as_object);
+    let field = |name: &str| {
+        nested
+            .and_then(|file| file.get(name))
+            .or_else(|| obj.get(name))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
+
+    let source = if let Some(url) = field("file_url").or_else(|| field("url")) {
+        if !is_http_url(url) {
+            return Err(err("file_url 仅支持 http / https 地址"));
+        }
+        json!({"type": "url", "url": url})
+    } else if let Some(data) = field("file_data") {
+        if is_http_url(data) {
+            json!({"type": "url", "url": data})
+        } else {
+            match parse_data_url(data) {
+                Some((media_type, data)) if media_type.starts_with("text/") => {
+                    let text = BASE64
+                        .decode(data.trim())
+                        .ok()
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                        .ok_or_else(|| err("file_data 不是有效的 base64 文本"))?;
+                    json!({"type": "text", "media_type": "text/plain", "data": text})
+                }
+                Some((media_type, data)) => {
+                    json!({"type": "base64", "media_type": media_type, "data": data})
+                }
+                None => json!({"type": "base64", "media_type": "application/pdf", "data": data}),
+            }
+        }
+    } else if field("file_id").is_some() {
+        return Err(err(
+            "不支持 file_id 引用的文件，请改用 file_url 或 file_data 传入 PDF",
+        ));
+    } else {
+        return Ok(None);
+    };
+
+    let mut block = json!({"type": "document", "source": source});
+    if let Some(filename) = field("filename") {
+        block["title"] = json!(filename);
+    }
+    Ok(Some(block))
 }
 
 fn is_http_url(url: &str) -> bool {

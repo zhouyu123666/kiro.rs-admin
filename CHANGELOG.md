@@ -6,6 +6,17 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### ✨ 新功能 — 文档块支持 PDF（`source.type` 为 `url` / `base64` / `text`）
+
+- `/v1/messages` 与 `/cc/v1/messages` 的 `{"type": "document", "source": {"type": "url", "url": "https://..."}}` 此前被转换器整块忽略，模型看不到文档。现在服务端下载 PDF、提取文字层，把文档块改写成文本块后发给上游；`base64`（`application/pdf`）和 `text`（`text/plain`）来源同样处理，`tool_result` 里的文档块也覆盖。
+- Kiro 上游没有文档输入通道：服务端把 PDF 改写成文本块加图片块；需要打开密码的 PDF 返回 400 并说明原因。
+- 扫描件：没有文字层的页渲染成 JPEG（长边 1568px）作为图片块跟在文本块后面，文字页和扫描页可以混排。一个 PDF 最多转 `KIRO_RS_DOCUMENT_MAX_IMAGE_PAGES` 页（默认 10，`0` 关闭），超出的页在文本末尾注明。
+- 文字页里的图表：有文字层但带图片或矢量图表的页，文字之外再附一张整页图片，文本里注明对应第几张图。判定只解释绘制指令、不出图（图片合计占页面 3% 以上，或路径不少于 30 条且至少 5 条宽高超过 20pt），表格线和背景框不算。与扫描页共用页数额度，扫描页优先。
+- 版式：`KIRO_RS_DOCUMENT_ALL_PAGE_IMAGES=1`（默认关闭）时普通文字页也附整页图片，优先级排在扫描页和带图表的页之后，受同一个页数上限约束。
+- URL 文档复用图片 URL 的下载逻辑（SSRF 防护、本轮失败回 400 / 历史失败替换为 `[document unavailable: <url>]`、1 小时缓存、单次请求 20 个 URL 上限）；大小上限和下载超时单独由 `KIRO_RS_DOCUMENT_URL_MAX_BYTES`（默认 32MB）、`KIRO_RS_DOCUMENT_URL_TIMEOUT_SECS`（默认 30 秒）控制。
+- OpenAI 兼容接口同步接入：`/v1/chat/completions` 的 `{"type": "file", "file": {...}}` 与 `/v1/responses` 的 `input_file` 转成文档块，支持 `file_url`（http / https，Chat Completions 上是扩展字段）和 `file_data`（data URL、裸 base64 或 http 地址），`filename` 作为标题；只有 `file_id` 的请求返回 400。此前这类 part 被忽略。
+- 模块 `anthropic::image_url` 更名为 `anthropic::media_url`；新增依赖 `pdf-extract`（文字提取）、`hayro`（页面渲染，纯 Rust，要求 Rust 1.92+）。
+
 ### 🔧 修复 — 速率类 429 把整个号池冷却 30 分钟
 
 - 上游 `{"reason":"USER_REQUEST_RATE_EXCEEDED"}`（`Too many requests, please wait before trying again.`）是秒级的请求速率限流，此前与 suspicious activity 风控共用 `accountThrottleCooldownSecs`（默认 1800 秒）。这类限流常在多个账号上同时出现，一个请求会在几秒内依次冷却所有账号，之后的请求全部返回「所有凭据均已禁用」。
